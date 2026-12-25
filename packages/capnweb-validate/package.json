@@ -1,6 +1,6 @@
 {
   "name": "capnweb-validate",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Build-time TypeScript validation transform for capnweb RPC.",
   "license": "MIT",
   "type": "module",
@@ -79,7 +79,7 @@
   },
   "devDependencies": {
     "@typescript/vfs": "^1.6.4",
-    "capnweb": "^0.12.0",
+    "capnweb": "workspace:capnweb-experimental-hibernation@^",
     "tsdown": "^0.22.0"
   },
   "publishConfig": {

@@ -13,7 +13,27 @@ export type RpcSessionExportProvenance = {
   captures?: ["import", number][];
   instructions?: unknown[];
   path?: PropertyPath;
+  /**
+   * Location of the capability inside the call result when reaching it means
+   * crossing a `Set` or `Map` (snapshot version 4). Those have no properties, so
+   * neither `path` nor map `instructions` can address their entries. When present
+   * this is used instead of both.
+   */
+  containerPath?: RpcSessionProvenanceSegment[];
 };
+
+/**
+ * One step of {@link RpcSessionExportProvenance.containerPath}: a property name or
+ * array index, or an entry of a `Set`/`Map` addressed by its zero-based position
+ * in iteration (insertion) order - a Set element, or the key or value of a Map
+ * entry.
+ */
+export type RpcSessionProvenanceSegment =
+    | string
+    | number
+    | ["set", number]
+    | ["mapKey", number]
+    | ["mapValue", number];
 
 /**
  * A replayable inbound call that introduced an imported capability into local
@@ -91,7 +111,8 @@ export type RpcSessionSnapshotPositiveBase = {
 };
 
 export type RpcSessionSnapshot = {
-  version: 1 | 2 | 3;
+  /** 4 marks a snapshot whose export provenance uses `containerPath`. */
+  version: 1 | 2 | 3 | 4;
   nextExportId: number;
   exports: RpcSessionSnapshotExport[];
   /** Peer-imported capabilities (stubs pointing back to the peer's exports).

@@ -9,6 +9,9 @@ import {
   RpcPromise,
   PromiseStubHook,
   PropertyPath,
+  ProvenancePath,
+  ContainerEntryRef,
+  hasContainerEntryRef,
   PayloadStubHook,
   ErrorStubHook,
   RpcTarget,
@@ -24,6 +27,7 @@ import type {
   RpcSessionCodecState,
   RpcSessionExportProvenance,
   RpcSessionImportReplay,
+  RpcSessionProvenanceSegment,
   RpcSessionSnapshot,
   RpcSessionSnapshotPositiveBase,
 } from "./hibernation.js";
@@ -231,13 +235,15 @@ type ExportTableEntry = {
   replayRecord?: RpcSessionImportReplay,
 };
 
+// A callback registered with onRpcBroken() on an unresolved import. `index` is its slot in
+// `session.onBrokenCallbacks`, kept so that the import owning the registration can delete it.
+type OnBrokenRegistration = {callback: (error: any) => void, index: number};
+
 // Entry on the imports table.
 class ImportTableEntry {
-  constructor(public session: RpcSessionImpl, public importId: number, pulling: boolean) {
-    if (pulling) {
-      this.activePull = Promise.withResolvers<void>();
-    }
-  }
+  // `pulling` is true if the peer will resolve this import without being sent a "pull" message.
+  constructor(public session: RpcSessionImpl, public importId: number,
+              private pulling: boolean) {}
 
   public localRefcount: number = 0;
   public remoteRefcount: number = 1;
@@ -245,9 +251,9 @@ class ImportTableEntry {
   private activePull?: PromiseWithResolvers<void>;
   public resolution?: StubHook;
 
-  // List of integer indexes into session.onBrokenCallbacks which are callbacks registered on
-  // this import. Initialized on first use (so `undefined` is the same as an empty list).
-  private onBrokenRegistrations?: number[];
+  // List of registrations in session.onBrokenCallbacks which are callbacks registered on this
+  // import. Initialized on first use (so `undefined` is the same as an empty list).
+  private onBrokenRegistrations?: OnBrokenRegistration[];
 
   resolve(resolution: StubHook) {
     // TODO: Need embargo handling here? PayloadStubHook needs to be wrapped in a
@@ -270,20 +276,23 @@ class ImportTableEntry {
     if (this.onBrokenRegistrations) {
       // Delete all our callback registrations from this session and re-register them on the
       // target stub.
-      for (let i of this.onBrokenRegistrations) {
-        let callback = this.session.onBrokenCallbacks[i];
+      for (let {callback, index} of this.onBrokenRegistrations) {
         let endIndex = this.session.onBrokenCallbacks.length;
         resolution.onBroken(callback);
-        if (this.session.onBrokenCallbacks[endIndex] === callback) {
+        let moved = this.session.onBrokenCallbacks[endIndex];
+        if (moved?.callback === callback) {
           // Oh, calling onBroken() just registered the callback back on this connection again.
           // But when the connection dies, we want all the callbacks to be called in the order in
           // which they were registered. So we don't want this one pushed to the back of the line
-          // here. So, let's remove the newly-added registration and keep the original.
+          // here. So, let's move the newly-added registration into the original's slot, updating
+          // its index so that its new owner can still unregister it.
           // TODO: This is quite hacky, think about whether this is really the right answer.
+          moved.index = index;
+          this.session.onBrokenCallbacks[index] = moved;
           delete this.session.onBrokenCallbacks[endIndex];
         } else {
           // The callback is now registered elsewhere, so delete it from our session.
-          delete this.session.onBrokenCallbacks[i];
+          delete this.session.onBrokenCallbacks[index];
         }
       }
       this.onBrokenRegistrations = undefined;
@@ -297,7 +306,7 @@ class ImportTableEntry {
 
   async awaitResolution(): Promise<RpcPayload> {
     if (!this.activePull) {
-      this.session.sendPull(this.importId);
+      if (!this.pulling) this.session.sendPull(this.importId);
       this.activePull = Promise.withResolvers<void>();
     }
     await this.activePull.promise;
@@ -308,6 +317,14 @@ class ImportTableEntry {
     if (this.resolution) {
       this.resolution.dispose();
     } else {
+      // No stub can observe this import anymore. Unregister its callbacks, or the session would
+      // retain them and call them when it ends. (Unless it is ending right now: then they are
+      // still owed a call.)
+      if (this.onBrokenRegistrations && !this.session.aborting) {
+        for (let {index} of this.onBrokenRegistrations) {
+          delete this.session.onBrokenCallbacks[index];
+        }
+      }
       this.abort(new Error("RPC was canceled because the RpcPromise was disposed."));
       this.sendRelease();
     }
@@ -322,8 +339,8 @@ class ImportTableEntry {
         this.activePull = undefined;
       }
 
-      // The RpcSession itself will have called all our callbacks so we don't need to track the
-      // registrations anymore.
+      // Either the RpcSession itself has called all our callbacks or dispose() has unregistered
+      // them, so we don't need to track the registrations anymore.
       this.onBrokenRegistrations = undefined;
     }
   }
@@ -332,11 +349,11 @@ class ImportTableEntry {
     if (this.resolution) {
       this.resolution.onBroken(callback);
     } else {
-      let index = this.session.onBrokenCallbacks.length;
-      this.session.onBrokenCallbacks.push(callback);
+      let registration = {callback, index: this.session.onBrokenCallbacks.length};
+      this.session.onBrokenCallbacks.push(registration);
 
       if (!this.onBrokenRegistrations) this.onBrokenRegistrations = [];
-      this.onBrokenRegistrations.push(index);
+      this.onBrokenRegistrations.push(registration);
     }
   }
 
@@ -443,6 +460,10 @@ class RpcImportHook extends StubHook {
     let entry = this.getEntry();
     if (entry.resolution) {
       return entry.resolution.get(path);
+    } else if (hasContainerEntryRef(path)) {
+      // Internal Set/Map addressing (hibernation provenance) has no wire representation.
+      return new ErrorStubHook(new Error(
+          "Can't address a Set or Map entry of a value held by the remote peer."));
     } else {
       return entry.session.sendCall(entry.importId, path);
     }
@@ -610,6 +631,37 @@ function cloneRpcExpr<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
 }
 
+// Converts a provenance path to and from its snapshot (JSON) form. See ContainerEntryRef.
+function encodeContainerPath(path: ProvenancePath): RpcSessionProvenanceSegment[] {
+  return path.map((part): RpcSessionProvenanceSegment => {
+    if (part instanceof ContainerEntryRef) {
+      return [part.part === "element" ? "set" : part.part === "key" ? "mapKey" : "mapValue",
+              part.index];
+    }
+    return part;
+  });
+}
+
+function decodeContainerPath(segments: unknown): ProvenancePath {
+  if (!(segments instanceof Array)) {
+    throw new TypeError("Invalid snapshot: export provenance containerPath must be an array.");
+  }
+  return segments.map((segment: unknown): string | number | ContainerEntryRef => {
+    if (typeof segment === "string" || typeof segment === "number") {
+      return segment;
+    }
+    if (segment instanceof Array && segment.length === 2 &&
+        Number.isInteger(segment[1]) && segment[1] >= 0) {
+      switch (segment[0]) {
+        case "set": return new ContainerEntryRef(segment[1], "element");
+        case "mapKey": return new ContainerEntryRef(segment[1], "key");
+        case "mapValue": return new ContainerEntryRef(segment[1], "value");
+      }
+    }
+    throw new TypeError("Invalid snapshot: unrecognized export provenance containerPath segment.");
+  });
+}
+
 function cloneImportReplay(replay: RpcSessionImportReplay): RpcSessionImportReplay {
   return {
     expr: cloneRpcExpr(replay.expr),
@@ -651,9 +703,13 @@ class RpcSessionImpl implements Importer, Exporter {
   // full set to re-bind. Sibling of `currentNegativeExportProvenanceExpr`.
   private currentResolveReplay?: RpcSessionImportReplay;
 
-  // Sparse array of onBrokenCallback registrations. Items are strictly appended to the end but
-  // may be deleted from the middle (hence leaving the array sparse).
-  onBrokenCallbacks: ((error: any) => void)[] = [];
+  // Sparse array of onBrokenCallback registrations, in the order they were registered. Items may
+  // be deleted from the middle (hence leaving the array sparse).
+  onBrokenCallbacks: OnBrokenRegistration[] = [];
+
+  // Set once abort() begins. From then on the callbacks above are all going to be called, so
+  // disposing an import no longer unregisters its callbacks.
+  aborting = false;
 
   // Encoding level from the transport (defaults to "string")
   private encodingLevel: EncodingLevel;
@@ -762,7 +818,28 @@ class RpcSessionImpl implements Importer, Exporter {
     this.abort(new Error("RPC session was shut down by disposing the main stub"), false);
   }
 
-  exportStub(hook: StubHook, path?: PropertyPath): ExportId {
+  // Builds the provenance for a new negative export found at `path` inside the result of the
+  // call currently being resolved (`currentNegativeExportProvenanceExpr`).
+  private makeNegativeExportProvenance(path: ProvenancePath | undefined): RpcSessionExportProvenance {
+    let origin = {
+      expr: cloneRpcExpr(this.currentNegativeExportProvenanceExpr),
+      ...(this.currentNegativeExportProducerId !== undefined ? {
+        producerExportId: this.currentNegativeExportProducerId,
+      } : {}),
+    };
+    if (path && hasContainerEntryRef(path)) {
+      // The capability sits inside a Set or Map, which map instructions cannot navigate.
+      return { ...origin, containerPath: encodeContainerPath(path) };
+    }
+    let mapProgram = __experimental_recordInputPath(<PropertyPath>(path ?? []));
+    return {
+      ...origin,
+      captures: mapProgram.captures,
+      instructions: mapProgram.instructions,
+    };
+  }
+
+  exportStub(hook: StubHook, path?: ProvenancePath): ExportId {
     if (this.abortReason) throw this.abortReason;
 
     let existingExportId = this.reverseExports.get(hook);
@@ -776,17 +853,7 @@ class RpcSessionImpl implements Importer, Exporter {
         hook,
         refcount: 1,
         ...(this.currentNegativeExportProvenanceExpr !== undefined ? {
-          provenance: (() => {
-            let mapProgram = __experimental_recordInputPath(path ?? []);
-            return {
-              expr: cloneRpcExpr(this.currentNegativeExportProvenanceExpr),
-              ...(this.currentNegativeExportProducerId !== undefined ? {
-                producerExportId: this.currentNegativeExportProducerId,
-              } : {}),
-              captures: mapProgram.captures,
-              instructions: mapProgram.instructions,
-            };
-          })(),
+          provenance: this.makeNegativeExportProvenance(path),
         } : {}),
       };
       this.reverseExports.set(hook, exportId);
@@ -799,7 +866,7 @@ class RpcSessionImpl implements Importer, Exporter {
     }
   }
 
-  exportPromise(hook: StubHook, path?: PropertyPath): ExportId {
+  exportPromise(hook: StubHook, path?: ProvenancePath): ExportId {
     if (this.abortReason) throw this.abortReason;
 
     // Promises always use a new ID because otherwise the recipient could miss the resolution.
@@ -808,17 +875,7 @@ class RpcSessionImpl implements Importer, Exporter {
       hook,
       refcount: 1,
       ...(this.currentNegativeExportProvenanceExpr !== undefined ? {
-        provenance: (() => {
-          let mapProgram = __experimental_recordInputPath(path ?? []);
-          return {
-            expr: cloneRpcExpr(this.currentNegativeExportProvenanceExpr),
-            ...(this.currentNegativeExportProducerId !== undefined ? {
-              producerExportId: this.currentNegativeExportProducerId,
-            } : {}),
-            captures: mapProgram.captures,
-            instructions: mapProgram.instructions,
-          };
-        })(),
+        provenance: this.makeNegativeExportProvenance(path),
       } : {}),
     };
     this.reverseExports.set(hook, exportId);
@@ -938,6 +995,9 @@ class RpcSessionImpl implements Importer, Exporter {
       ++this.pullCount;
       exp.pull = resolve().then(
         payload => {
+          // If the peer already released this export, it isn't waiting for a resolution.
+          if (this.exports[exportId] !== exp) return;
+
           const previousExpr = this.currentNegativeExportProvenanceExpr;
           const previousProducerId = this.currentNegativeExportProducerId;
           const previousReplay = this.currentResolveReplay;
@@ -965,6 +1025,7 @@ class RpcSessionImpl implements Importer, Exporter {
           if (autoRelease) this.releaseExport(exportId, 1);
         },
         error => {
+          if (this.exports[exportId] !== exp) return;
           this.trace("ensureResolvingExport.reject", {
             exportId,
             error: error instanceof Error ? error.message : String(error),
@@ -999,7 +1060,11 @@ class RpcSessionImpl implements Importer, Exporter {
   }
 
   getImport(hook: StubHook): ImportId | undefined {
-    if (hook instanceof RpcImportHook && hook.entry && hook.entry.session === this) {
+    // A settled entry has already released its import (resolve() calls sendRelease()), so its
+    // importId no longer names anything on the peer. Fall through to exporting the resolution,
+    // the way dispose(), abort() and onBroken() all branch on `resolution`.
+    if (hook instanceof RpcImportHook && hook.entry && hook.entry.session === this &&
+        !hook.entry.resolution) {
       return hook.entry.importId;
     } else {
       return undefined;
@@ -1108,8 +1173,13 @@ class RpcSessionImpl implements Importer, Exporter {
     // return undefined here, leaving the snapshot at version 2.
     const codec = (this.transport as RpcTransportWithCustomEncoding).snapshotState?.();
 
+    // Provenance that crosses a Set or Map uses a form older builds would not understand (they
+    // would bind the whole call result in place of the capability), so mark the snapshot with a
+    // version they refuse. Snapshots without one keep their existing version.
+    const usesContainerPaths = exports.some(exp => exp.provenance?.containerPath !== undefined);
+
     return {
-      version: codec ? 3 : 2,
+      version: usesContainerPaths ? 4 : codec ? 3 : 2,
       nextExportId: this.nextExportId,
       exports,
       ...(imports.length > 0 ? {imports} : {}),
@@ -1231,6 +1301,9 @@ class RpcSessionImpl implements Importer, Exporter {
       try {
         devalue = Devaluator.devaluate(args.value, undefined, this, args, this.encodingLevel);
       } catch (err) {
+        // Disposing the partially-serialized payload is safe: any hooks already exported were
+        // dups of the payload's hooks, and the Devaluator rolls back its own export-table entries
+        // before rethrowing.
         args.dispose();
         throw err;
       }
@@ -1238,11 +1311,6 @@ class RpcSessionImpl implements Importer, Exporter {
       // HACK: Since the args is an array, devaluator will wrap in a second array. Need to unwrap.
       // TODO: Clean this up somehow.
       value.push((<Array<unknown>>devalue)[0]);
-
-      // Serializing the payload takes ownership of all stubs within, so the payload itself does
-      // not need to be disposed on success. If serialization threw partway through, disposing
-      // the payload above is safe: any hooks already exported were dups of the payload's hooks,
-      // and the Devaluator rolls back its own export-table entries before rethrowing.
     }
     // Allocate the import entry AFTER devaluate succeeds. Computing importId from
     // `this.imports.length` here (not before devaluate) is required because
@@ -1251,6 +1319,13 @@ class RpcSessionImpl implements Importer, Exporter {
     // there is nothing to clean up.
     const importId = this.imports.length;
     this.send(["push", importId, value]);
+
+    // A payload parsed off the wire, or deep-copied to wait on a promise, still owns its hooks:
+    // the message only carries dups of them or cites their import IDs. Dispose them once the
+    // message is sent, since that can release an import the message cites. For params straight
+    // from the app, which don't own their stubs, this does nothing.
+    args?.dispose();
+
     const entry = new ImportTableEntry(this, importId, false);
     this.imports.push(entry);
     this.trace("sendCall", { importId, targetImportId: id, pathLength: path.length, hasArgs: !!args });
@@ -1279,6 +1354,7 @@ class RpcSessionImpl implements Importer, Exporter {
     value.push((<Array<unknown>>devalue)[0]);
 
     this.send(["oneway", value]);
+    args.dispose();  // only after sending, as in sendCall()
     this.trace("sendOneway", { targetImportId: id, pathLength: path.length });
   }
 
@@ -1307,6 +1383,7 @@ class RpcSessionImpl implements Importer, Exporter {
     const importId = this.imports.length;
     let msg = ["stream", importId, value];
     let size = this.send(msg);
+    args.dispose();  // only after sending, as in sendCall()
     if (size === undefined) {
       size = estimateEncodedSize(msg);
     }
@@ -1384,6 +1461,10 @@ class RpcSessionImpl implements Importer, Exporter {
     // Don't double-abort.
     if (this.abortReason !== undefined) return;
 
+    // App code called below (onSendError, the transport, and the callbacks themselves) may dispose
+    // stubs, which must not unregister callbacks not yet called.
+    this.aborting = true;
+
     this.cancelReadLoop?.(error);
     this.cancelReadLoop = undefined;
 
@@ -1435,12 +1516,15 @@ class RpcSessionImpl implements Importer, Exporter {
     // including deleted indexes -- bad. We need to use `for/let/in` instead.
     for (let i in this.onBrokenCallbacks) {
       try {
-        this.onBrokenCallbacks[i](error);
+        this.onBrokenCallbacks[i].callback(error);
       } catch (err) {
         // Treat as unhandled rejection.
         Promise.resolve(err);
       }
     }
+    // Every callback has been called, so stop retaining them.
+    this.onBrokenCallbacks = [];
+
     for (let i in this.imports) {
       this.imports[i].abort(error);
     }
@@ -1720,7 +1804,12 @@ class RpcSessionImpl implements Importer, Exporter {
    * of exports a single call produced (the caller disposes `base` once afterward).
    */
   private deriveExportHookFromBase(provenance: RpcSessionExportProvenance, base: StubHook): StubHook {
-    if (provenance.instructions) {
+    if (provenance.containerPath) {
+      // The capability sits inside a Set or Map. get() follows the path through local values
+      // (deep-copying or dup()ing what it finds, so `base` is not consumed) and forwards across
+      // any promise in the way, exactly as it does for a plain property path.
+      return base.get(<PropertyPath><unknown>decodeContainerPath(provenance.containerPath));
+    } else if (provenance.instructions) {
       const captures = (provenance.captures ?? []).map(captureExpr => {
         const capturePayload = new Evaluator(this).evaluate(cloneRpcExpr(captureExpr));
         const captureValue = capturePayload.value;
@@ -1825,7 +1914,8 @@ class RpcSessionImpl implements Importer, Exporter {
   }
 
   private restoreFromSnapshot(snapshot: RpcSessionSnapshot) {
-    if (snapshot.version !== 1 && snapshot.version !== 2 && snapshot.version !== 3) {
+    if (snapshot.version !== 1 && snapshot.version !== 2 && snapshot.version !== 3 &&
+        snapshot.version !== 4) {
       throw new Error(`Unsupported RPC session snapshot version: ${snapshot.version}`);
     }
 

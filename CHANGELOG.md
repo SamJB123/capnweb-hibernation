@@ -1,5 +1,16 @@
 # capnweb
 
+## 0.13.1-hibernation.0
+
+- Merge upstream through `cf9c192` (capnweb 0.13.1 plus the unreleased `onRpcBroken()` disposal fix): `Set` and `Map` serialization, ReadableStreams in forwarded and queued calls, release of call arguments once a forwarded or queued call is sent, settled-promise references, byte-view copying on structured-clone transports, required optional stub members, and `capnweb-validate` 0.3.2. See the upstream `0.13.0` and `0.13.1` entries below.
+- **Behaviour change from upstream:** disposing a remote stub and all its dups now unregisters its `onRpcBroken()` callbacks. To keep listening on a stub received as a call parameter, `.dup()` it.
+- **Hibernation: capabilities inside `Set` and `Map` values survive a wake.** Sets and Maps have no properties, so the property path that export provenance records could not reach a capability held in one. Provenance now addresses such an entry by its position in iteration (insertion) order: a Set element, or the key or value of a Map entry, at any nesting depth and mixed freely with objects and arrays. As with array indexes, this relies on the re-evaluated call returning its entries in the same order.
+  - Snapshot format: an affected export carries `provenance.containerPath` (for example `["groups", 1, ["mapValue", 0], ["set", 2]]`) in place of `instructions`, and the snapshot is marked `version: 4`. Snapshots with no such export are unchanged (version 2 or 3), and versions 1-3 still restore. Builds older than this one refuse a version 4 snapshot instead of binding the wrong object, so do not roll back across a hibernation that holds Set/Map capabilities.
+  - No wire-protocol change: positional addressing is internal to restoration. A peer still cannot pipeline into a Set or Map entry.
+- The upstream release of forwarded call arguments is also applied to the fork's `["oneway"]` send path.
+- CBOR: `Set` and `Map` round-trip under all eight codec option combinations.
+- `capnweb-validate` is now tested against this workspace's build instead of the published `capnweb`.
+
 ## 0.12.0-hibernation.3
 
 - Consolidate onto `main` and one npm `latest` release line, including optional CBOR support.
@@ -188,6 +199,42 @@ Rebased the `capnweb-experimental-hibernation` fork onto upstream `capnweb` 0.8.
 - `HibernatableWebSocketSession<T>` is now generic and `getRemoteMain()` returns `RpcStub<T>`. Both `__experimental_newHibernatableWebSocketRpcSession<T>` and `__experimental_resumeHibernatableWebSocketRpcSession<T>` now thread `T` through to the returned session, eliminating the need for `as unknown as RpcStub<T>` at every call site that needs the worker-side capability.
 - Fixed an import-table leak in `sendCall`, `sendStream`, and `sendMap` when the args payload fails to serialize (e.g. non-serializable argument). The import-table entry is now allocated *after* `Devaluator.devaluate` succeeds, mirroring the upstream first-party shape and avoiding the orphan slot left behind on throw.
 - Fixed an export leak / spurious `toJSON` RPC call triggered by snapshot capture in the `push` and `stream` receive handlers. `cloneRpcExpr(msg[2])` is now called once *before* `evaluateWithCurrentProvenance` mutates the expression in place; reusing the pre-mutation clone for both `importReplays` and `sourceExpr` prevents `JSON.stringify` from probing live `RpcStub` proxies created during evaluation.
+## 0.13.1
+
+### Patch Changes
+
+- [#305](https://github.com/cloudflare/capnweb/pull/305) [`23d8e79`](https://github.com/cloudflare/capnweb/commit/23d8e79568be29e866e2f42aa2a42262e69121fd) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix optional members of `T` (`build?: number`) being typed as possibly `undefined` on `RpcStub<T>`, `RpcPromise<T>` and `ValidatedStub<T>`. Reading a stub member always yields a promise, so the member is required again, as it was before 0.13.0; the awaited value is still `number | undefined`.
+
+## 0.13.0
+
+### Minor Changes
+
+- [#232](https://github.com/cloudflare/capnweb/pull/232) [`3447dde`](https://github.com/cloudflare/capnweb/commit/3447dde415b4e27541e73563f7608e3d1d23b85c) Thanks [@srikrsna](https://github.com/srikrsna)! - Support serializing `Map` objects over RPC.
+
+  `Map` keys follow the same rules as `Set` elements: stubs are allowed, but promises and `Blob`s are
+  not allowed as direct keys. Sending a `Map` with either as a key over a connection throws a
+  `TypeError`. `Map` values may be promises, `Blob`s, or stubs.
+
+- [#225](https://github.com/cloudflare/capnweb/pull/225) [`296d9c0`](https://github.com/cloudflare/capnweb/commit/296d9c0380c87eaad07440f8caf426cd93051548) Thanks [@dimitropoulos](https://github.com/dimitropoulos)! - Support serializing `RegExp` objects over RPC.
+
+- [#229](https://github.com/cloudflare/capnweb/pull/229) [`7666553`](https://github.com/cloudflare/capnweb/commit/766655329fe4fe2dada67c8b4e82e3a81e38b194) Thanks [@srikrsna](https://github.com/srikrsna)! - Support serializing `Set` objects over RPC.
+
+  A `Set` can contain stubs, but promises and `Blob`s are not allowed as direct elements. Sending a
+  `Set` containing either over a connection throws a `TypeError`.
+
+### Patch Changes
+
+- [#296](https://github.com/cloudflare/capnweb/pull/296) [`66ed2fd`](https://github.com/cloudflare/capnweb/commit/66ed2fd21307e524165703e0ad7db5839cfd9a19) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix `ReadableStream`s and `Request`/`Response` bodies failing in calls forwarded to another session or made through a pending `RpcPromise`.
+
+- [#294](https://github.com/cloudflare/capnweb/pull/294) [`e354b6b`](https://github.com/cloudflare/capnweb/commit/e354b6b1b089e4f60174e6344a51db2ff67baea3) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix stubs passed as call arguments never being released when the call is forwarded to a remote stub (including from a `.map()` callback) or made through a pending `RpcPromise`.
+
+- [#294](https://github.com/cloudflare/capnweb/pull/294) [`e354b6b`](https://github.com/cloudflare/capnweb/commit/e354b6b1b089e4f60174e6344a51db2ff67baea3) Thanks [@ndisidore](https://github.com/ndisidore)! - Stop sending a `resolve` or `reject` message for a promise the peer has already released. Passing a still-pending promise in a call that was forwarded could otherwise invoke `onSendError` with an internal error even though the call succeeded.
+
+- [#287](https://github.com/cloudflare/capnweb/pull/287) [`143d13d`](https://github.com/cloudflare/capnweb/commit/143d13d8eb3268b11303b590fbcd60bec6af2a2f) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix `MessagePort` sessions leaking a byte view's entire backing buffer instead of only the view's bytes.
+
+- [#267](https://github.com/cloudflare/capnweb/pull/267) [`60551aa`](https://github.com/cloudflare/capnweb/commit/60551aac6e68344e7605d4a54d81ae409d21d2c8) Thanks [@Kanishkrawatt](https://github.com/Kanishkrawatt)! - Fix a whole-session abort when a settled `RpcPromise` (or a property of one) is passed back as an argument to a later call. Previously this re-sent an import id that had already been released.
+
+- [#294](https://github.com/cloudflare/capnweb/pull/294) [`e354b6b`](https://github.com/cloudflare/capnweb/commit/e354b6b1b089e4f60174e6344a51db2ff67baea3) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix an unhandled rejection when a call that was passed a promise fails, or is forwarded, before the promise is pulled.
 
 ## 0.12.0
 

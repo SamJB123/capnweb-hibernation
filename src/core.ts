@@ -146,8 +146,52 @@ export let RpcTarget = workersModule ? workersModule.RpcTarget : class {};
 
 export type PropertyPath = (string | number)[];
 
-type TypeForRpc = "unsupported" | "primitive" | "object" | "function" | "array" | "date" |
-    "bigint" | "bytes" | "blob" | "stub" | "rpc-promise" | "rpc-target" | "rpc-thenable" |
+// Hibernation fork: an internal-only path segment that addresses one entry of a `Set` or `Map`
+// by its position in iteration order ("element" of a Set; "key" or "value" of a Map entry).
+//
+// Sets and Maps have no properties, so an ordinary property path cannot reach a capability held
+// inside one. Export provenance needs to: on restore, the call that produced the capability is
+// re-evaluated and the capability is located again inside the fresh result. Both containers
+// iterate in insertion order, so the position is as stable as an array index is.
+//
+// These segments never appear on the wire. The Evaluator only admits strings and numbers in a
+// path, so a peer cannot use one to pipeline into a Set or Map; only provenance restoration
+// (see RpcSessionImpl.deriveExportHookFromBase) constructs them.
+export class ContainerEntryRef {
+  constructor(
+      public readonly index: number,
+      public readonly part: "element" | "key" | "value") {}
+}
+
+// A property path that may also cross Set/Map boundaries. Used only for export provenance.
+export type ProvenancePath = (string | number | ContainerEntryRef)[];
+
+// Returns true if `path` contains a segment that only local values can be navigated by.
+export function hasContainerEntryRef(path: ReadonlyArray<unknown>): boolean {
+  for (let part of path) {
+    if (part instanceof ContainerEntryRef) return true;
+  }
+  return false;
+}
+
+function followContainerEntryRef(value: unknown, ref: ContainerEntryRef): unknown {
+  let index = 0;
+  if (value instanceof Set) {
+    if (ref.part !== "element") return undefined;
+    for (let element of value) {
+      if (index++ === ref.index) return element;
+    }
+  } else if (value instanceof Map) {
+    if (ref.part === "element") return undefined;
+    for (let entry of value) {
+      if (index++ === ref.index) return ref.part === "key" ? entry[0] : entry[1];
+    }
+  }
+  return undefined;
+}
+
+type TypeForRpc = "unsupported" | "primitive" | "object" | "function" | "array" | "date" | "set" |
+    "map" | "bigint" | "bytes" | "blob" | "stub" | "rpc-promise" | "rpc-target" | "rpc-thenable" |
     "error" | "undefined" | "writable" | "readable" | "regexp" | "url" | "headers" | "request" |
     "response";
 
@@ -205,6 +249,12 @@ export function typeForRpc(value: unknown): TypeForRpc {
 
     case RegExp.prototype:
       return "regexp";
+
+    case Set.prototype:
+      return "set";
+
+    case Map.prototype:
+      return "map";
 
     case Uint8Array.prototype:
     case BUFFER_PROTOTYPE:
@@ -854,7 +904,13 @@ async function pullPromise(promise: RpcPromise): Promise<unknown> {
 // =======================================================================================
 // RpcPayload
 
-export type LocatedPromise = {parent: object, property: string | number, promise: RpcPromise};
+export type PropertyName = string | number | {mapKey: unknown};
+
+export function mapKeyToPropertyName(key: unknown): PropertyName {
+  return typeof key === "string" || typeof key === "number" ? key : {mapKey: key};
+}
+
+export type LocatedPromise = {parent: object, property: PropertyName, promise: RpcPromise};
 
 // Represents the params to an RPC call, or the resolution of an RPC promise, as it passes
 // through the system.
@@ -1155,12 +1211,14 @@ export class RpcPayload {
         }
       }
     } else {
-      throw new Error("owned payload shouldn't contain raw ReadableStreams");
+      // "owned" and being serialized, e.g. a forwarded call or result. The pipe locks the stream
+      // at once, so the payload's own hook can no longer cancel it: create one, as for params.
+      return streamImpl.createReadableStreamHook(stream);
     }
   }
 
   private deepCopy(
-      value: unknown, oldParent: object | undefined, property: string | number, parent: object,
+      value: unknown, oldParent: object | undefined, property: PropertyName, parent: object,
       dupStubs: boolean, owner: RpcPayload | null): unknown {
     let kind = typeForRpc(value);
     switch (kind) {
@@ -1189,6 +1247,53 @@ export class RpcPayload {
         let result = new Array(len);
         for (let i = 0; i < len; i++) {
           result[i] = this.deepCopy(array[i], array, i, result, dupStubs, owner);
+        }
+        return result;
+      }
+
+      case "set": {
+        // We have to construct the new set first, then fill it in, so we can pass it as the
+        // parent.
+        let set = <Set<unknown>>value;
+        let elements = [...set];
+        for (let val of elements) {
+          let kind = typeForRpc(val);
+          if (kind === "rpc-promise" || kind === "rpc-thenable") {
+            throw new TypeError(
+                "Cannot pass a promise as an element of a Set. Await the value before " +
+                "adding it to the Set.");
+          }
+        }
+
+        let result = new Set();
+        let index = 0;
+        for (let val of elements) {
+          let copy = this.deepCopy(val, set, index++, result, dupStubs, owner);
+          result.add(copy);
+        }
+        return result;
+      }
+
+      case "map": {
+        // We have to construct the new map first, then fill it in, so we can pass it as the
+        // parent.
+        let map = <Map<unknown, unknown>>value;
+        let entries = [...map];
+        for (let [key] of entries) {
+          let kind = typeForRpc(key);
+          if (kind === "rpc-promise" || kind === "rpc-thenable") {
+            throw new TypeError(
+                "Cannot pass a promise as a key of a Map. Await the value before using it as a " +
+                "key.");
+          }
+        }
+
+        let result = new Map();
+        for (let [key, val] of entries) {
+          // As with Set elements, the key's location is never used since keys can't be promises.
+          let keyCopy = this.deepCopy(key, map, -1, result, dupStubs, owner);
+          result.set(keyCopy, this.deepCopy(
+              val, map, mapKeyToPropertyName(keyCopy), result, dupStubs, owner));
         }
         return result;
       }
@@ -1266,6 +1371,11 @@ export class RpcPayload {
         let stream = <ReadableStream>value;
         let hook: StubHook;
         if (owner) {
+          if (owner.source === "owned") {
+            // The copy and `owner` would each cancel the stream when disposed, with no shared
+            // refcount. Fail rather than hand out a stream the other may already have cancelled.
+            throw new Error("Can't copy a ReadableStream.");
+          }
           hook = owner.getHookForReadableStream(stream, oldParent, dupStubs);
         } else {
           hook = streamImpl.createReadableStreamHook(stream);
@@ -1326,7 +1436,12 @@ export class RpcPayload {
       try {
         this.value = this.deepCopy(this.value, undefined, "value", this, dupStubs, this);
       } catch (err) {
-        // Roll back the change.
+        // Roll back duplicates accumulated while copying params. Return values transfer ownership,
+        // so their original structure remains responsible for disposal on this error path.
+        if (dupStubs) {
+          this.hooks.forEach(hook => hook.dispose());
+          this.promises.forEach(promise => promise.promise[Symbol.dispose]());
+        }
         this.hooks = undefined;
         this.promises = undefined;
         throw err;
@@ -1343,14 +1458,19 @@ export class RpcPayload {
     }
   }
 
-  // Resolve all promises in this payload and then assign the final value into `parent[property]`.
-  private deliverTo(parent: object, property: string | number, promises: Promise<any>[]): void {
+  // Resolve all promises in this payload and then assign the final value into `parent[property]`,
+  // or `parent.set(key, value)` if `parent` is a `Map`.
+  private deliverTo(parent: object, property: PropertyName, promises: Promise<any>[]): void {
     this.ensureDeepCopied();
 
     if (this.value instanceof RpcPromise) {
       RpcPayload.deliverRpcPromiseTo(this.value, parent, property, promises);
     } else {
-      (<any>parent)[property] = this.value;
+      if (parent instanceof Map) {
+        parent.set(typeof property === "object" ? property.mapKey : property, this.value);
+      } else {
+        (<any>parent)[<string | number>property] = this.value;
+      }
 
       for (let record of this.promises!) {
         // Note that because we already did ensureDeepCopied(), replacing each promise with its
@@ -1363,7 +1483,7 @@ export class RpcPayload {
   }
 
   private static deliverRpcPromiseTo(
-      promise: RpcPromise, parent: object, property: string | number,
+      promise: RpcPromise, parent: object, property: PropertyName,
       promises: Promise<unknown>[]) {
     // deepCopy() should have replaced any property stubs with normal promise stubs.
     let hook = unwrapStubNoProperties(promise);
@@ -1571,6 +1691,23 @@ export class RpcPayload {
         return;
       }
 
+      case "set": {
+        let set = <Set<unknown>>value;
+        for (let element of set) {
+          this.disposeImpl(element, set);
+        }
+        return;
+      }
+
+      case "map": {
+        let map = <Map<unknown, unknown>>value;
+        for (let [key, val] of map) {
+          this.disposeImpl(key, map);
+          this.disposeImpl(val, map);
+        }
+        return;
+      }
+
       case "object": {
         let object = <Record<string, unknown>>value;
         for (let i in object) {
@@ -1719,6 +1856,23 @@ export class RpcPayload {
         return;
       }
 
+      case "set": {
+        let set = <Set<unknown>>value;
+        for (let element of set) {
+          this.ignoreUnhandledRejectionsImpl(element);
+        }
+        return;
+      }
+
+      case "map": {
+        let map = <Map<unknown, unknown>>value;
+        for (let [key, val] of map) {
+          this.ignoreUnhandledRejectionsImpl(key);
+          this.ignoreUnhandledRejectionsImpl(val);
+        }
+        return;
+      }
+
       case "object": {
         let object = <Record<string, unknown>>value;
         for (let i in object) {
@@ -1773,6 +1927,26 @@ function followPath(value: unknown, parent: object | undefined,
     parent = <object>value;
 
     let part = path[i];
+    if (<unknown>part instanceof ContainerEntryRef) {
+      // Hibernation fork: internal Set/Map entry addressing, see ContainerEntryRef.
+      let ref = <ContainerEntryRef><unknown>part;
+      switch (typeForRpc(value)) {
+        case "stub":
+        case "rpc-promise": {
+          let {hook: hook, pathIfPromise} = unwrapStubAndPath(<RpcStub>value);
+          return { hook, remainingPath:
+              pathIfPromise ? pathIfPromise.concat(path.slice(i)) : path.slice(i) };
+        }
+        case "set":
+        case "map":
+          value = followContainerEntryRef(value, ref);
+          break;
+        default:
+          value = undefined;
+          break;
+      }
+      continue;
+    }
     if (part in Object.prototype) {
       // Don't allow messing with Object.prototype properties over RPC. We block these even if
       // the specific object has overridden them for consistency with the deserialization code,
@@ -1857,6 +2031,8 @@ function followPath(value: unknown, parent: object | undefined,
       case "bytes":
       case "blob":
       case "date":
+      case "set":
+      case "map":
       case "error":
       case "url":
       case "regexp":

@@ -142,6 +142,34 @@ describe("CBOR codec over an RPC session", () => {
     expect(serverTransport.sawBinary).toBe(true);
   });
 
+  it.each([
+    {},
+    { stateful: true },
+    { optimizeEnvelope: true },
+    { structuredClone: true },
+    { stateful: true, optimizeEnvelope: true },
+    { stateful: true, structuredClone: true },
+    { optimizeEnvelope: true, structuredClone: true },
+    { stateful: true, optimizeEnvelope: true, structuredClone: true },
+  ])("round-trips upstream Set and Map values with CBOR options %j", async options => {
+    const [clientTransport, serverTransport] = makePair();
+    const server = new RpcSession(
+      withCodec(serverTransport, createCborCodec(options)), new TestApi());
+    const client = new RpcSession<TestApi>(
+      withCodec(clientTransport, createCborCodec(options)));
+    using remote = client.getRemoteMain();
+    using local = server.getRemoteMain();
+    const set = new Set<unknown>(["a", 1, ["push", 2], new Date(5)]);
+    const map = new Map<unknown, unknown>([["k", new Set([1n])], [7, { push: [1] }], [["x"], /y/g]]);
+    const result = await remote.echo({ set, map }) as { set: Set<unknown>, map: Map<unknown, unknown> };
+    expect(result.set).toBeInstanceOf(Set);
+    expect(result.map).toBeInstanceOf(Map);
+    expect(result.set).toEqual(set);
+    expect([...result.map]).toEqual([...map]);
+    expect(clientTransport.sawBinary).toBe(true);
+    expect(serverTransport.sawBinary).toBe(true);
+  });
+
   it("makes calls end-to-end and actually sends binary frames", async () => {
     const codec = createCborCodec();
     const [clientTransport, serverTransport] = makePair();

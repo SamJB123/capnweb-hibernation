@@ -29,6 +29,12 @@ let SERIALIZE_TEST_CASES: Record<string, unknown> = {
   '{"foo":[[123]]}': {foo: [123]},
   '{"foo":[[123]],"bar":[[456,789]]}': {foo: [123], bar: [456, 789]},
 
+  '["set",[1,2,"abc",[[123]]]]': new Set([1, 2, "abc", [123]]),
+
+  '["map",[]]': new Map(),
+  '["map",[[1,"one"],["two",[[2]]],[["date",1234],{"nested":true}]]]':
+      new Map<unknown, unknown>([[1, "one"], ["two", [2]], [new Date(1234), {nested: true}]]),
+
   '["bigint","123"]': 123n,
   '["date",1234]': new Date(1234),
   '["bytes","aGVsbG8h"]': new TextEncoder().encode("hello!"),
@@ -139,6 +145,8 @@ describe("simple serialization", () => {
     expect(() => deserialize('["unknown_type", "param"]')).toThrowError();
     expect(() => deserialize('["date"]')).toThrowError(); // missing timestamp
     expect(() => deserialize('["error"]')).toThrowError(); // missing type and message
+    expect(() => deserialize('["map",[[1]]]')).toThrowError(); // entry isn't a key/value pair
+    expect(() => deserialize('["map",[1]]')).toThrowError(); // entry isn't an array
   })
 
   it("can serialize large Uint8Array without stack overflow", () => {
@@ -668,6 +676,24 @@ async function pumpMicrotasks() {
   for (let i = 0; i < 16; i++) {
     await Promise.resolve();
   }
+}
+
+// Runs `callback` and fails if it leaves behind an unhandled rejection. Only Node gives us a way
+// to observe these, so on other runtimes this just runs the callback.
+async function expectNoUnhandledRejections(callback: () => Promise<void>) {
+  let onNode = typeof process !== "undefined" && typeof process.on === "function";
+  let unhandled: unknown[] = [];
+  let listener = (reason: unknown) => { unhandled.push(reason); };
+  if (onNode) process.on("unhandledRejection", listener);
+  try {
+    await callback();
+
+    // Unhandled rejections are reported once the microtask queue drains.
+    await new Promise(resolve => setTimeout(resolve, 0));
+  } finally {
+    if (onNode) process.off("unhandledRejection", listener);
+  }
+  expect(unhandled).toStrictEqual([]);
 }
 
 class TestHarness<T extends RpcTarget> {
@@ -1578,6 +1604,508 @@ describe("promise pipelining", () => {
     await expect(() => promise).rejects.toThrow("test error");
     await expect(() => promise2).rejects.toThrow("test error");
   });
+
+  it("doesn't create an unhandled rejection when a call taking a promise fails", async () => {
+    await using harness = new TestHarness(new TestTarget());
+    let stub: any = harness.stub;
+
+    // The call fails before the server ever pulls the promise it received, so the server disposes
+    // an import that is still pending.
+    await expectNoUnhandledRejections(async () => {
+      using counter = new RpcPromise<Counter>(Promise.resolve(new Counter(4)));
+      await expect(() => stub.noSuchMethod(counter)).rejects.toThrow("is not a function");
+    });
+  });
+});
+
+describe("promises and Blobs inside a Set", () => {
+  // A promise or Blob is delivered by substituting the value into its parent, i.e.
+  // `parent[property] = value`, and a Set has no property that names an element. Rather than mutate
+  // the Set behind the application's back, we reject it. Stubs need no substitution and remain
+  // valid Set elements.
+  const PROMISE_ERROR = "Cannot serialize a promise as an element of a Set";
+  const LOCAL_PROMISE_ERROR = "Cannot pass a promise as an element of a Set";
+  const BLOB_ERROR = "Cannot serialize a Blob as an element of a Set";
+  const DESERIALIZE_ERROR = "Cannot deserialize a promise as an element of a Set";
+
+  class SetTarget extends RpcTarget {
+    square(i: number) {
+      return i * i;
+    }
+
+    // Reports what actually arrived. Deliberately does not await the elements: an unresolved
+    // promise is still thenable, so awaiting would hide a failure to substitute it.
+    inspect(container: Set<unknown>) {
+      return {
+        isSet: container instanceof Set,
+        elements: [...container].map(element => {
+          // RPC stubs and promises are callable, so typeof reports "function", not "object".
+          let objectLike = element !== null &&
+              (typeof element === "object" || typeof element === "function");
+          return objectLike && typeof (<any>element).then === "function"
+              ? "<unresolved>" : element;
+        }),
+        // Anything here is a resolved value that was written onto the Set as a property instead
+        // of replacing the element it belongs to.
+        strayProps: Object.getOwnPropertyNames(container),
+      };
+    }
+
+    // Sending a Blob over a connection means streaming it, so it arrives behind a promise and hits
+    // the same restriction, even though the application never created a promise.
+    makeBlobSet() {
+      return new Set([new Blob(["first"])]);
+    }
+
+    // Hands the stub straight back inside a Set. Since the caller is the one that exported it, the
+    // caller's Evaluator sees the element as an ["import", id] expression.
+    bounce(stub: any) {
+      return new Set([stub.dup()]);
+    }
+
+    makeCounter(i: number) {
+      return new Counter(i);
+    }
+
+    // Stubs are passed by reference rather than substituted, so they remain legal elements.
+    async incrementAll(container: Set<unknown>) {
+      let results: number[] = [];
+      for (let element of container) {
+        results.push(await (<any>element).increment(1));
+      }
+      return {isSet: container instanceof Set, results};
+    }
+  }
+
+  it("rejects a promise sent inside a Set", async () => {
+    await using harness = new TestHarness(new SetTarget());
+    let stub = harness.stub;
+    using promise = stub.square(3);
+
+    // Thrown synchronously at the call site, like any other unserializable argument.
+    expect(() => stub.inspect(new Set<unknown>(["alpha", promise, "omega"])))
+        .toThrow(PROMISE_ERROR);
+
+    // The failed call must not have poisoned the session.
+    expect(await stub.inspect(new Set<unknown>(["alpha", "omega"])))
+        .toStrictEqual({isSet: true, elements: ["alpha", "omega"], strayProps: []});
+  });
+
+  it("rejects a promise in a Set passed to a local stub", async () => {
+    let targetDisposed = false;
+    class DisposableCounter extends Counter {
+      [Symbol.dispose]() { targetDisposed = true; }
+    }
+
+    {
+      using stub = new RpcStub(new SetTarget());
+      using counter = new RpcStub(new DisposableCounter(5));
+      using promise = stub.square(3);
+      let source = new Set<unknown>(["alpha", counter, promise, "omega"]);
+
+      // The local path copies at delivery time, so this surfaces as a rejection.
+      await expect(() => stub.inspect(source)).rejects.toThrow(LOCAL_PROMISE_ERROR);
+
+      // The caller's Set is left exactly as it was.
+      expect([...source]).toStrictEqual(["alpha", counter, promise, "omega"]);
+      expect(Object.getOwnPropertyNames(source)).toStrictEqual([]);
+    }
+
+    // The failed partial copy must not retain its duplicate of the preceding stub.
+    expect(targetDisposed).toBe(true);
+  });
+
+  it("rejects a Blob sent inside a Set", async () => {
+    await using harness = new TestHarness(new SetTarget());
+    let stream = new ReadableStream();
+
+    // All elements are validated before encoding starts, so neither this preceding stream nor the
+    // Blob creates a pipe. The harness checks at the end of the test that no import leaked.
+    expect(() => harness.stub.inspect(new Set<unknown>([stream, new Blob(["hello"])])))
+        .toThrow(BLOB_ERROR);
+  });
+
+  it("rejects a Blob in a Set returned to the caller", async () => {
+    await using harness = new TestHarness(new SetTarget());
+
+    // Caught by the server as it serializes its result. Note the arrow function: an RpcPromise is
+    // callable, so passing one to `expect(...).rejects` directly would make vitest invoke it.
+    await expect(() => harness.stub.makeBlobSet()).rejects.toThrow(BLOB_ERROR);
+  });
+
+  it("rejects a Set containing a Blob in plain serialize()", () => {
+    expect(() => serialize(new Set([new Blob(["hello"])]))).toThrow(BLOB_ERROR);
+  });
+
+  it("accepts a Blob in a Set passed to a local stub", async () => {
+    using stub = new RpcStub(new SetTarget());
+    let blob = new Blob(["hello"]);
+
+    // A same-process call streams nothing. The app receives this very Blob, so no promise is
+    // involved and there is nothing to substitute. Only a Blob crossing a connection is a problem.
+    let result = await stub.inspect(new Set<unknown>([blob]));
+
+    expect(result.elements).toStrictEqual([blob]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("accepts a promise nested inside a Set element", async () => {
+    await using harness = new TestHarness(new SetTarget());
+    let stub = harness.stub;
+    using promise = stub.square(4);
+
+    // Only a promise that is *itself* an element is a problem. Here the promise's parent is the
+    // inner object, which has a property to write the resolution to.
+    let result = await stub.inspect(new Set<unknown>([{value: promise}]));
+
+    expect(result.elements).toStrictEqual([{value: 16}]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("accepts a stub sent inside a Set", async () => {
+    await using harness = new TestHarness(new SetTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    expect(await harness.stub.incrementAll(new Set<unknown>([counter])))
+        .toStrictEqual({isSet: true, results: [6]});
+  });
+
+  it("accepts a stub pointing back at the peer inside a Set", async () => {
+    await using harness = new TestHarness(new SetTarget());
+
+    using counter = await harness.stub.makeCounter(5);
+
+    expect(await harness.stub.incrementAll(new Set<unknown>([counter])))
+        .toStrictEqual({isSet: true, results: [6]});
+  });
+
+  it("accepts a stub in a Set returned to the caller", async () => {
+    await using harness = new TestHarness(new SetTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    using result = await harness.stub.bounce(counter);
+
+    // The returned stub remains a stub when the Set is sent over the wire again.
+    expect(await harness.stub.incrementAll(result))
+        .toStrictEqual({isSet: true, results: [6]});
+  });
+
+  it("accepts a stub in a Set passed to a local stub", async () => {
+    using stub = new RpcStub(new SetTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    expect(await stub.incrementAll(new Set<unknown>([counter])))
+        .toStrictEqual({isSet: true, results: [6]});
+  });
+
+  it("rejects a promise arriving inside a Set from a peer", async () => {
+    // The sender-side check above means a well-behaved peer never produces this message, so we
+    // have to forge it: rewrite the outgoing call so the argument that was an array containing a
+    // pipelined promise becomes a *Set* containing that same promise. This exercises the
+    // receiver's own guard, which is what stops a hostile or buggy peer from corrupting a Set.
+    //
+    // Not using `await using`: the forged message breaks the session, so the harness's
+    // end-of-test "everything was disposed" check does not apply.
+    let harness = new TestHarness(new SetTarget());
+    let stub = harness.stub;
+
+    let origSend = harness.clientTransport.send;
+    harness.clientTransport.send = function(message: string) {
+      let rewritten = JSON.stringify(JSON.parse(message), function(_key, value) {
+        // Match the escaped-array encoding `[[<element>]]` and re-encode it as `["set", [...]]`.
+        if (value instanceof Array && value.length === 1 &&
+            value[0] instanceof Array && value[0].length === 1 &&
+            value[0][0] instanceof Array && value[0][0][0] === "pipeline") {
+          return ["set", value[0]];
+        }
+        return value;
+      });
+      return origSend.call(this, rewritten);
+    };
+
+    using promise = stub.square(3);
+    await expect(() => stub.inspect([promise] as any)).rejects.toThrow(DESERIALIZE_ERROR);
+  });
+});
+
+describe("promises, Blobs, and stubs inside a Map", () => {
+  // Map keys follow the same rules as Set elements: a promise or Blob is delivered by substituting
+  // the value into its parent, i.e. `parent[property] = value`, and a Map has no property that
+  // names a key. Rather than rebuild the Map behind the application's back, we reject it. Stubs
+  // need no substitution and remain valid keys.
+  //
+  // Values are a different story: once the key is known, a temporary setter can replace the value
+  // under that key in place, so promises and Blobs remain valid Map values. These tests pin the
+  // behavior of those setters on both the wire path (Evaluator) and the local path
+  // (RpcPayload.deepCopy).
+  const PROMISE_ERROR = "Cannot serialize a promise as a key of a Map";
+  const LOCAL_PROMISE_ERROR = "Cannot pass a promise as a key of a Map";
+  const BLOB_ERROR = "Cannot serialize a Blob as a key of a Map";
+  const DESERIALIZE_ERROR = "Cannot deserialize a promise as a key of a Map";
+
+  class MapTarget extends RpcTarget {
+    square(i: number) {
+      return i * i;
+    }
+
+    // Reports what actually arrived. Deliberately does not await the entries: an unresolved
+    // promise is still thenable, so awaiting would hide a failure to substitute it.
+    inspect(container: Map<unknown, unknown>) {
+      let render = (value: unknown) => {
+        // RPC stubs and promises are callable, so typeof reports "function", not "object".
+        let objectLike = value !== null &&
+            (typeof value === "object" || typeof value === "function");
+        return objectLike && typeof (<any>value).then === "function" ? "<unresolved>" : value;
+      };
+      return {
+        isMap: container instanceof Map,
+        entries: [...container].map(([key, value]) => [render(key), render(value)]),
+        // Anything here is a resolved value that was written onto the Map as a property instead
+        // of replacing the value it belongs to.
+        strayProps: Object.getOwnPropertyNames(container),
+      };
+    }
+
+    // Blobs are always delivered through the promise machinery, so this exercises the value slot
+    // in the returning direction without any pipelining on the caller's part.
+    makeBlobValueMap() {
+      return new Map([["first", new Blob(["one"])], ["second", new Blob(["two"])]]);
+    }
+
+    // Sending a Blob over a connection means streaming it, so it arrives behind a promise and hits
+    // the key restriction, even though the application never created a promise.
+    makeBlobKeyMap() {
+      return new Map([[new Blob(["key"]), "value"]]);
+    }
+
+    // Hands the stub straight back as a Map key. Since the caller is the one that exported it, the
+    // caller's Evaluator sees the key as an ["import", id] expression.
+    bounce(stub: any) {
+      return new Map([[stub.dup(), "counter"]]);
+    }
+
+    makeCounter(i: number) {
+      return new Counter(i);
+    }
+
+    // Stubs are passed by reference rather than substituted, so they remain legal keys.
+    async incrementAll(container: Map<unknown, unknown>) {
+      let results: [number, unknown][] = [];
+      for (let [key, value] of container) {
+        results.push([await (<any>key).increment(1), value]);
+      }
+      return {isMap: container instanceof Map, results};
+    }
+  }
+
+  it("substitutes a promise sent as a Map value", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    let stub = harness.stub;
+    using promise = stub.square(3);
+
+    let result = await stub.inspect(new Map<unknown, unknown>([
+      ["alpha", 1], ["beta", promise], ["omega", 3],
+    ]));
+
+    expect(result.isMap).toBe(true);
+    expect(result.entries).toStrictEqual([["alpha", 1], ["beta", 9], ["omega", 3]]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("substitutes multiple promise values at their own positions", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    let stub = harness.stub;
+    using first = stub.square(3);
+    using second = stub.square(4);
+
+    let result = await stub.inspect(new Map<unknown, unknown>([
+      ["a", first], ["b", 0], ["c", second], ["d", first],
+    ]));
+
+    expect(result.entries).toStrictEqual([["a", 9], ["b", 0], ["c", 16], ["d", 9]]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("leaves no residue when a promise is nested inside a Map key or value", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    let stub = harness.stub;
+    using inKey = stub.square(3);
+    using inValue = stub.square(4);
+
+    // Only a promise that is *itself* a key is a problem. Here each promise's parent is an inner
+    // object, which has a property to write the resolution to, so the Map needs no setter.
+    let result = await stub.inspect(new Map<unknown, unknown>([[{key: inKey}, {value: inValue}]]));
+
+    expect(result.entries).toStrictEqual([[{key: 9}, {value: 16}]]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("substitutes Blobs in Map values returned to the caller", async () => {
+    await using harness = new TestHarness(new MapTarget());
+
+    let received = await harness.stub.makeBlobValueMap();
+
+    expect(received).toBeInstanceOf(Map);
+    expect(Object.getOwnPropertyNames(received)).toStrictEqual([]);
+    expect([...received.keys()]).toStrictEqual(["first", "second"]);
+    expect(await received.get("first")!.text()).toBe("one");
+    expect(await received.get("second")!.text()).toBe("two");
+  });
+
+  it("substitutes promise values in a Map passed to a local stub", async () => {
+    using stub = new RpcStub(new MapTarget());
+    using first = stub.square(3);
+    using second = stub.square(4);
+    let source = new Map<unknown, unknown>([["alpha", first], ["beta", "middle"], ["omega", second]]);
+
+    let result = await stub.inspect(source);
+
+    expect(result.entries).toStrictEqual([["alpha", 9], ["beta", "middle"], ["omega", 16]]);
+    expect(result.strayProps).toStrictEqual([]);
+
+    // deepCopy() must fix up its copy, not the caller's Map.
+    expect([...source]).toStrictEqual([["alpha", first], ["beta", "middle"], ["omega", second]]);
+    expect(Object.getOwnPropertyNames(source)).toStrictEqual([]);
+  });
+
+  it("rejects a promise sent as a Map key", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    let stub = harness.stub;
+    using promise = stub.square(3);
+
+    // Thrown synchronously at the call site, like any other unserializable argument.
+    expect(() => stub.inspect(new Map<unknown, unknown>([["alpha", 1], [promise, 2]])))
+        .toThrow(PROMISE_ERROR);
+
+    // The failed call must not have poisoned the session.
+    expect(await stub.inspect(new Map<unknown, unknown>([["alpha", 1]])))
+        .toStrictEqual({isMap: true, entries: [["alpha", 1]], strayProps: []});
+  });
+
+  it("rejects a promise key in a Map passed to a local stub", async () => {
+    let targetDisposed = false;
+    class DisposableCounter extends Counter {
+      [Symbol.dispose]() { targetDisposed = true; }
+    }
+
+    {
+      using stub = new RpcStub(new MapTarget());
+      using counter = new RpcStub(new DisposableCounter(5));
+      using promise = stub.square(3);
+      let source = new Map<unknown, unknown>([["alpha", counter], [promise, "omega"]]);
+
+      // The local path copies at delivery time, so this surfaces as a rejection.
+      await expect(() => stub.inspect(source)).rejects.toThrow(LOCAL_PROMISE_ERROR);
+
+      // The caller's Map is left exactly as it was.
+      expect([...source]).toStrictEqual([["alpha", counter], [promise, "omega"]]);
+      expect(Object.getOwnPropertyNames(source)).toStrictEqual([]);
+    }
+
+    // The failed copy must not retain a duplicate of the stub in the preceding entry.
+    expect(targetDisposed).toBe(true);
+  });
+
+  it("rejects a Blob sent as a Map key", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    let stream = new ReadableStream();
+
+    // All keys are validated before encoding starts, so neither the preceding stream value nor
+    // the Blob creates a pipe. The harness checks at the end of the test that no import leaked.
+    expect(() => harness.stub.inspect(new Map<unknown, unknown>([
+      ["stream", stream], [new Blob(["hello"]), "blob"],
+    ]))).toThrow(BLOB_ERROR);
+  });
+
+  it("rejects a Blob key in a Map returned to the caller", async () => {
+    await using harness = new TestHarness(new MapTarget());
+
+    // Caught by the server as it serializes its result. Note the arrow function: an RpcPromise is
+    // callable, so passing one to `expect(...).rejects` directly would make vitest invoke it.
+    await expect(() => harness.stub.makeBlobKeyMap()).rejects.toThrow(BLOB_ERROR);
+  });
+
+  it("rejects a Map with a Blob key in plain serialize()", () => {
+    expect(() => serialize(new Map([[new Blob(["hello"]), 1]]))).toThrow(BLOB_ERROR);
+  });
+
+  it("accepts a Blob key in a Map passed to a local stub", async () => {
+    using stub = new RpcStub(new MapTarget());
+    let blob = new Blob(["hello"]);
+
+    // A same-process call streams nothing. The app receives this very Blob, so no promise is
+    // involved and there is nothing to substitute. Only a Blob crossing a connection is a problem.
+    let result = await stub.inspect(new Map<unknown, unknown>([[blob, "value"]]));
+
+    expect(result.entries).toStrictEqual([[blob, "value"]]);
+    expect(result.strayProps).toStrictEqual([]);
+  });
+
+  it("accepts a stub sent as a Map key", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    expect(await harness.stub.incrementAll(new Map<unknown, unknown>([[counter, "c"]])))
+        .toStrictEqual({isMap: true, results: [[6, "c"]]});
+  });
+
+  it("accepts a stub pointing back at the peer as a Map key", async () => {
+    await using harness = new TestHarness(new MapTarget());
+
+    using counter = await harness.stub.makeCounter(5);
+
+    expect(await harness.stub.incrementAll(new Map<unknown, unknown>([[counter, "c"]])))
+        .toStrictEqual({isMap: true, results: [[6, "c"]]});
+  });
+
+  it("accepts a stub as a Map key returned to the caller", async () => {
+    await using harness = new TestHarness(new MapTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    using result = await harness.stub.bounce(counter);
+
+    // The returned stub remains a stub when the Map is sent over the wire again.
+    expect(await harness.stub.incrementAll(result))
+        .toStrictEqual({isMap: true, results: [[6, "counter"]]});
+  });
+
+  it("accepts a stub as a Map key passed to a local stub", async () => {
+    using stub = new RpcStub(new MapTarget());
+    using counter = new RpcStub(new Counter(5));
+
+    expect(await stub.incrementAll(new Map<unknown, unknown>([[counter, "c"]])))
+        .toStrictEqual({isMap: true, results: [[6, "c"]]});
+  });
+
+  it("rejects a promise arriving as a Map key from a peer", async () => {
+    // The sender-side check above means a well-behaved peer never produces this message, so we
+    // have to forge it: rewrite the outgoing call so the argument that was an array containing a
+    // pipelined promise becomes a *Map* whose key is that same promise. This exercises the
+    // receiver's own guard, which is what stops a hostile or buggy peer from corrupting a Map.
+    //
+    // Not using `await using`: the forged message breaks the session, so the harness's
+    // end-of-test "everything was disposed" check does not apply.
+    let harness = new TestHarness(new MapTarget());
+    let stub = harness.stub;
+
+    let origSend = harness.clientTransport.send;
+    harness.clientTransport.send = function(message: string) {
+      let rewritten = JSON.stringify(JSON.parse(message), function(_key, value) {
+        // Match the escaped-array encoding `[[<element>]]` and re-encode it as
+        // `["map", [[<element>, 1]]]`.
+        if (value instanceof Array && value.length === 1 &&
+            value[0] instanceof Array && value[0].length === 1 &&
+            value[0][0] instanceof Array && value[0][0][0] === "pipeline") {
+          return ["map", [[value[0][0], 1]]];
+        }
+        return value;
+      });
+      return origSend.call(this, rewritten);
+    };
+
+    using promise = stub.square(3);
+    await expect(() => stub.inspect([promise] as any)).rejects.toThrow(DESERIALIZE_ERROR);
+  });
 });
 
 describe("map() over RPC", () => {
@@ -1651,6 +2179,31 @@ describe("map() over RPC", () => {
       [[], [0], [0], [0, 1], [0, 1, 1], [0, 1, 1, 2, 3], [0, 1, 1, 2, 3, 5, 8, 13],
           [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144]],
     ]);
+  });
+
+  it("releases a stub passed in a call made by the callback", async () => {
+    let disposed = false;
+    class Item extends RpcTarget {
+      [Symbol.dispose]() { disposed = true; }
+    }
+    class Shelf extends RpcTarget {
+      getItem() { return {item: new Item()}; }
+    }
+    class Sink extends RpcTarget {
+      take(_item: RpcStub<Item>) { return "taken"; }
+    }
+
+    await using harness = new TestHarness(new Shelf());
+    using sink = new RpcStub(new Sink());
+
+    {
+      // The server replays the callback, calling back to the client's sink with the item.
+      using entry = harness.stub.getItem();
+      expect(await entry.map(x => sink.take(x.item))).toBe("taken");
+    }
+
+    await pumpMicrotasks();
+    expect(disposed).toBe(true);
   });
 });
 
@@ -2181,6 +2734,127 @@ describe("onRpcBroken", () => {
       {which: "hangingCall", error: new Error("test disconnect")},
     ]);
   });
+
+  it("does not call back for capabilities disposed before the connection is lost", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let harness = new TestHarness(new TestTarget());
+    let stub = harness.stub;
+    let fired: string[] = [];
+    stub.onRpcBroken(() => { fired.push("main"); });
+
+    let counter = await stub.makeCounter(0);
+    counter.onRpcBroken(() => { fired.push("counter"); });
+    counter[Symbol.dispose]();
+
+    // A callback registered on a promise moves to the stub the promise resolves to.
+    let promise = stub.makeCounter(0);
+    promise.onRpcBroken(() => { fired.push("promise"); });
+    (await promise)[Symbol.dispose]();
+
+    harness.clientTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(fired).toStrictEqual(["main"]);
+  });
+
+  it("calls back for a capability disposed by an earlier callback", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let harness = new TestHarness(new TestTarget());
+    let stub = harness.stub;
+    let counter = await stub.makeCounter(0);
+    let fired: string[] = [];
+    stub.onRpcBroken(() => { counter[Symbol.dispose](); });
+    counter.onRpcBroken(() => { fired.push("counter"); });
+
+    harness.clientTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(fired).toStrictEqual(["counter"]);
+  });
+
+  it("callbacks are retained by dups", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let harness = new TestHarness(new TestTarget());
+    let counter = await harness.stub.makeCounter(0);
+    let calls = 0;
+    counter.onRpcBroken(() => { ++calls; });
+    let dup = counter.dup();
+    counter[Symbol.dispose]();
+
+    harness.clientTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(calls).toBe(1);
+  });
+
+  it("calls back for a parameter stub only if a dup outlives the call", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let fired: string[] = [];
+    let kept: RpcStub<Counter>[] = [];
+    class Watcher extends RpcTarget {
+      watch(counter: RpcStub<Counter>, name: string, keep: boolean) {
+        counter.onRpcBroken(() => { fired.push(name); });
+        if (keep) kept.push(counter.dup());
+      }
+    }
+    let harness = new TestHarness(new Watcher());
+    await harness.stub.watch(new Counter(0), "kept", true);
+    await harness.stub.watch(new Counter(0), "dropped", false);
+
+    harness.serverTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(fired).toStrictEqual(["kept"]);
+  });
+
+  it("calls back for callbacks registered while the session is aborting", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let fired: string[] = [];
+    let kept: RpcStub<Counter> | undefined;
+    class Watcher extends RpcTarget {
+      watch(counter: RpcStub<Counter>) {
+        kept = counter.dup();
+        kept.onRpcBroken(() => { fired.push("early"); });
+      }
+    }
+
+    // An abort calls onSendError (to serialize the abort message) and then the transport's
+    // abort(), both before it calls any onRpcBroken() callback.
+    let harness = new TestHarness(new Watcher(), {
+      onSendError() { kept!.onRpcBroken(() => { fired.push("onSendError"); }); },
+    });
+    (harness.serverTransport as RpcTransport).abort = () => {
+      kept!.onRpcBroken(() => { fired.push("transport.abort"); });
+    };
+    await harness.stub.watch(new Counter(0));
+
+    harness.serverTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(fired).toStrictEqual(["early", "onSendError", "transport.abort"]);
+  });
+
+  it("calls back for a capability disposed while the session is aborting", async () => {
+    // Intentionally don't use `using` here because we expect the stats to be wrong after a
+    // disconnect.
+    let fired: string[] = [];
+    let kept: RpcStub<Counter> | undefined;
+    class Watcher extends RpcTarget {
+      watch(counter: RpcStub<Counter>) {
+        kept = counter.dup();
+        kept.onRpcBroken(() => { fired.push("kept"); });
+      }
+    }
+
+    // The transport's abort() runs before any onRpcBroken() callback.
+    let harness = new TestHarness(new Watcher());
+    (harness.serverTransport as RpcTransport).abort = () => { kept![Symbol.dispose](); };
+    await harness.stub.watch(new Counter(0));
+
+    harness.serverTransport.forceReceiveError(new Error("test disconnect"));
+    await pumpMicrotasks();
+    expect(fired).toStrictEqual(["kept"]);
+  });
 });
 
 // =======================================================================================
@@ -2379,6 +3053,116 @@ describe("RpcImportHook argument disposal", () => {
     argument[Symbol.dispose]();
     expect(spy.wasDisposed()).toBe(true);
   });
+
+  it("stream() disposes owned args once the call is sent", async () => {
+    await using harness = new TestHarness(new TestTarget());
+
+    let spy = disposalSpy();
+    let argument = new RpcStub(spy.target);
+
+    let hook = unwrapStubTakingOwnership(<any>harness.stub.dup());
+
+    let payload = RpcPayload.fromAppParams([argument]);
+    payload.ensureDeepCopied();
+
+    await hook.stream(["returnNull"], payload).promise;
+
+    hook.dispose();
+    argument[Symbol.dispose]();
+    await pumpMicrotasks();
+    expect(spy.wasDisposed()).toBe(true);
+  });
+});
+
+// =======================================================================================
+
+describe("forwarding calls to a stub from another session", () => {
+  // The near session's main object is a stub pointing into the far session. A call on it is not
+  // delivered to a local function: its arguments, as parsed off the wire, are serialized again
+  // onto the far session.
+
+  it("releases a forwarded stub once the callee releases it", async () => {
+    let disposed = false;
+    class Listener extends RpcTarget {
+      notify() { return "notified"; }
+      [Symbol.dispose]() { disposed = true; }
+    }
+
+    class Publisher extends RpcTarget {
+      private listener?: RpcStub<Listener>;
+      subscribe(listener: RpcStub<Listener>) { this.listener = listener.dup(); }
+      publish() { return this.listener!.notify(); }
+      unsubscribe() { this.listener![Symbol.dispose](); }
+    }
+
+    await using far = new TestHarness(new Publisher());
+    await using near = new TestHarness(far.stub.dup());
+    let stub = near.stub;
+
+    await stub.subscribe(new Listener());
+    expect(await stub.publish()).toBe("notified");
+    expect(disposed).toBe(false);
+
+    await stub.unsubscribe();
+    expect(disposed).toBe(true);
+  });
+
+  it("forwards a pipelined argument", async () => {
+    await using far = new TestHarness(new TestTarget());
+    await using near = new TestHarness(far.stub.dup());
+    let stub = near.stub;
+
+    // On the far session, only the forwarded arguments refer to the counter promise. It must not
+    // be released before the call that cites it has been sent.
+    using counter = stub.makeCounter(4);
+    expect(await stub.incrementCounter(counter, 2)).toBe(6);
+  });
+
+  it("forwards a promise exported by the caller", async () => {
+    await using far = new TestHarness(new TestTarget());
+    await using near = new TestHarness(far.stub.dup());
+    let stub = near.stub;
+
+    // The near session imports this promise, forwards it, and then releases its own import of
+    // it while still unresolved.
+    await expectNoUnhandledRejections(async () => {
+      using counter = new RpcPromise<Counter>(Promise.resolve(new Counter(4)));
+      expect(await stub.incrementCounter(counter, 2)).toBe(6);
+    });
+  });
+
+  it("doesn't reject a forwarded promise that the near session released while pending", async () => {
+    await using far = new TestHarness(new TestTarget());
+    await using near = new TestHarness(far.stub.dup());
+    let stub = near.stub;
+
+    let pending = Promise.withResolvers<Counter>();
+    using counter = new RpcPromise<Counter>(pending.promise);
+    let result = stub.incrementCounter(counter, 2);
+
+    // Let the near session forward the call and release its import of the promise.
+    await pumpMicrotasks();
+    pending.resolve(new Counter(4));
+    expect(await result).toBe(6);
+
+    // The release is not a failure, so the caller must not report one for the promise.
+    expect(near.clientTransport.sentLog.filter(msg => msg.startsWith('["reject"')))
+        .toStrictEqual([]);
+  });
+
+  it("doesn't reject a forwarded promise that came from another session", async () => {
+    await using other = new TestHarness(new TestTarget());
+    await using far = new TestHarness(new TestTarget());
+    await using near = new TestHarness(far.stub.dup());
+
+    {
+      using counter = other.stub.makeCounter(4);
+      expect(await near.stub.incrementCounter(counter, 2)).toBe(6);
+    }
+
+    expect(near.clientTransport.sentLog.filter(msg => msg.startsWith('["reject"')))
+        .toStrictEqual([]);
+  });
 });
 
 // =======================================================================================
@@ -2469,6 +3253,19 @@ describe("constructing RpcPromise from a promise", () => {
     using stub = new RpcPromise<number>(Promise.reject(new Error("ignored")));
     using result = stub.map(i => i);  // never awaited; disposal alone must observe the error
     await pumpMicrotasks();
+  });
+
+  it("releases a stub passed in a call made through the promise", async () => {
+    let disposed = false;
+    class DisposableCounter extends Counter {
+      [Symbol.dispose]() { disposed = true; }
+    }
+
+    await using harness = new TestHarness(new TestTarget());
+    using stub = new RpcPromise<TestTarget>(Promise.resolve(harness.stub.dup()));
+
+    expect(await stub.incrementCounter(new DisposableCounter(4), 2)).toBe(6);
+    expect(disposed).toBe(true);
   });
 
   it("disposes the eventual target when disposed before resolution", async () => {
@@ -2726,6 +3523,35 @@ describe("MessagePorts", () => {
     // Wait for the client to detect the broken connection
     await expect(() => brokenPromise).rejects.toThrow(
         new Error("Peer closed MessagePort connection."));
+  });
+
+  it("sends only the bytes a view covers, not the rest of its backing buffer", async () => {
+    if (typeof Buffer === "undefined") return; // skip in browsers
+
+    // Small Node Buffers are views into a shared pool of unrelated data, and structured clone
+    // copies a view's whole backing buffer. Buffer and Int16Array cover the unmarked and
+    // type-marked encode paths.
+    let backing = new Uint8Array(64).map((_, i) => i).buffer;
+    let buffer = Buffer.from(backing, 8, 4);
+    let int16 = new Int16Array(backing, 16, 2);
+    class BytesServer extends RpcTarget {
+      getBytes() { return [buffer, int16]; }
+    }
+
+    let channel = new MessageChannel();
+    // Inspect messages as they arrive: decoding rewrites them in place.
+    let crossedBufferSizes: number[] = [];
+    function collect(value: unknown) {
+      if (ArrayBuffer.isView(value)) crossedBufferSizes.push(value.buffer.byteLength);
+      else if (value instanceof Array) value.forEach(collect);
+    }
+    channel.port2.addEventListener("message", event => collect(event.data));
+
+    newMessagePortRpcSession(channel.port1, new BytesServer());
+    using stub = newMessagePortRpcSession<BytesServer>(channel.port2);
+
+    expect(await stub.getBytes()).toStrictEqual([new Uint8Array(buffer), int16]);
+    expect(crossedBufferSizes).toStrictEqual([4, 4]);
   });
 });
 
@@ -3743,6 +4569,132 @@ describe("ReadableStream over RPC", () => {
 
     expect(result).toEqual([1, 2, 3]);
   });
+
+  // In the next two tests, the near session's main object is a stub pointing into the far session.
+  // A stream crossing both sessions is parsed off the wire by one and serialized again onto the
+  // other, without ever being delivered to the application in between.
+
+  it("can return a ReadableStream through a stub forwarded from another session", async () => {
+    class StreamProvider extends RpcTarget {
+      getStream(): ReadableStream<string> {
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue("from");
+            controller.enqueue("afar");
+            controller.close();
+          }
+        });
+      }
+    }
+
+    await using far = new TestHarness(new StreamProvider());
+    await using near = new TestHarness(far.stub.dup());
+    let stream: any = await near.stub.getStream();
+
+    let chunks: string[] = [];
+    let reader = stream.getReader();
+    while (true) {
+      let { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+
+    expect(chunks).toEqual(["from", "afar"]);
+  });
+
+  it("can send a ReadableStream through a stub forwarded from another session", async () => {
+    let stream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("to");
+        controller.enqueue("afar");
+        controller.close();
+      }
+    });
+
+    class StreamReceiver extends RpcTarget {
+      async receiveStream(stream: ReadableStream<string>) {
+        let chunks: string[] = [];
+        let reader = stream.getReader();
+        while (true) {
+          let { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value!);
+        }
+        return chunks;
+      }
+    }
+
+    await using far = new TestHarness(new StreamReceiver());
+    await using near = new TestHarness(far.stub.dup());
+    let result = await near.stub.receiveStream(stream);
+
+    expect(result).toEqual(["to", "afar"]);
+  });
+
+  it("can send a ReadableStream in a call made through a pending RpcPromise", async () => {
+    let stream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("queued");
+        controller.close();
+      }
+    });
+
+    class StreamReceiver extends RpcTarget {
+      async receiveStream(stream: ReadableStream<string>) {
+        let reader = stream.getReader();
+        let { value } = await reader.read();
+        return value;
+      }
+    }
+
+    await using harness = new TestHarness(new StreamReceiver());
+
+    // The call is queued until the promise resolves to the stub, then replayed with its args.
+    using pending = new RpcPromise<StreamReceiver>(Promise.resolve(harness.stub.dup()));
+    expect(await pending.receiveStream(stream)).toBe("queued");
+  });
+
+  it("can send a Request with a body in a call made through a pending RpcPromise", async () => {
+    class RequestReceiver extends RpcTarget {
+      async readBody(request: Request) {
+        return await request.text();
+      }
+    }
+
+    await using harness = new TestHarness(new RequestReceiver());
+
+    using pending = new RpcPromise<RequestReceiver>(Promise.resolve(harness.stub.dup()));
+    let request = new Request("http://example.com/", { method: "POST", body: "queued body" });
+    expect(await pending.readBody(request)).toBe("queued body");
+  });
+
+  it("refuses to copy a ReadableStream out of a result that was already delivered", async () => {
+    class StreamProvider extends RpcTarget {
+      getObject() {
+        return {
+          stream: new ReadableStream<string>({
+            start(controller) {
+              controller.enqueue("chunk");
+              controller.close();
+            }
+          })
+        };
+      }
+    }
+
+    await using harness = new TestHarness(new StreamProvider());
+    using promise = harness.stub.getObject();
+    let result = await promise;
+
+    // The result already holds the stream. A second holder isn't supported, and must fail rather
+    // than receive a stream which disposing the result would cancel.
+    await expect(() => promise.stream).rejects.toThrow("Can't copy a ReadableStream");
+
+    // The result's own stream is unaffected.
+    let reader = result.stream.getReader();
+    expect(await reader.read()).toEqual({ done: false, value: "chunk" });
+    expect((await reader.read()).done).toBe(true);
+  });
 });
 
 // =======================================================================================
@@ -4296,5 +5248,57 @@ describe("fire-and-forget calls", () => {
     // A property path on the stub is refused: pass the target stub and the path separately.
     expect(() => __experimental_onewayCall((harness.stub as any).note, "call", [1]))
         .toThrow(TypeError);
+  });
+});
+
+describe("settled import references", () => {
+  // Regression: ImportTableEntry.resolve() stores `resolution` and immediately calls
+  // sendRelease(), so the import id is dead on both sides -- but the entry keeps `importId`,
+  // because the release accounting names the id through it. getImport() then still handed out
+  // that dead id, so passing the settled promise object into a later message re-serialized a
+  // released id. The peer could not find it and threw inside readLoop, and because readLoop is
+  // wrapped in a single session-wide `.catch(err => this.abort(err))`, a call-level fault
+  // destroyed the entire session.
+  //
+  // dispose(), abort() and onBroken() all already branch on `resolution`; getImport() did not.
+  it("does not cite a released import id after the reference has settled", async () => {
+    await using harness = new TestHarness(new TestTarget());
+
+    // Awaiting settles the entry: the resolution is stored and the import is released.
+    let promise = harness.stub.returnNumber(7);
+    await promise;
+
+    // Passing the same *promise object* (not its awaited value) as an argument is what
+    // re-serialized the now-dead id.
+    expect(await harness.stub.square(promise)).toBe(49);
+
+    // The load-bearing assertion: a failing call would be tolerable, a dead session is not.
+    expect(await harness.stub.returnNumber(3)).toBe(3);
+  });
+
+  // Same as above, but through a property path on the settled promise, which the serializer
+  // resolves via hook.get(path) on the settled entry rather than hook.dup().
+  it("does not cite a released import id via a property of a settled reference", async () => {
+    await using harness = new TestHarness(new TestTarget());
+
+    let promise = harness.stub.callSquare(harness.stub, 7);
+    await promise;
+
+    expect(await harness.stub.square(promise.result)).toBe(2401);
+    expect(await harness.stub.returnNumber(3)).toBe(3);
+  });
+
+  // A guard that cleared `importId` instead of gating its use would stop the release
+  // accounting naming the id, leaking the peer's exports.
+  it("still releases settled imports by id", async () => {
+    await using harness = new TestHarness(new TestTarget());
+
+    await harness.stub.returnNumber(1);
+    await harness.stub.returnNumber(2);
+    await pumpMicrotasks();
+
+    // Both settled imports must have been released on the wire, not just dropped locally.
+    expect(harness.client.getStats()).toStrictEqual({imports: 1, exports: 1});
+    expect(harness.server.getStats()).toStrictEqual({imports: 1, exports: 1});
   });
 });

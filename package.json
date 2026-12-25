@@ -1,6 +1,6 @@
 {
   "name": "capnweb-experimental-hibernation",
-  "version": "0.12.0-hibernation.3",
+  "version": "0.13.1-hibernation.0",
   "description": "JavaScript/TypeScript-native RPC library with Promise Pipelining",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

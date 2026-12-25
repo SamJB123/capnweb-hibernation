@@ -15,6 +15,8 @@ The following types can be passed over RPC, in arguments or return values:
 - Primitive values: strings, numbers, booleans, `null`, `undefined`
 - Plain objects (e.g. from object literals)
 - Arrays
+- `Set`
+- `Map`
 - `bigint`
 - `Date`
 - `ArrayBuffer`, `DataView`, and typed arrays
@@ -26,6 +28,13 @@ The following types can be passed over RPC, in arguments or return values:
 - `RegExp`
 - `Headers`, `Request`, and `Response` from the Fetch API
 
+A `Set` cannot contain a promise or `Blob` directly when sent over a connection. Stubs are valid set
+elements, and promises and `Blob`s may still appear inside a plain object or array used as an
+element.
+
+`Map` keys follow the same rules as `Set` elements. `Map` values have no such restriction: a value
+may be a promise, `Blob`, or stub.
+
 ## Passed by reference
 
 - Classes that extend [`RpcTarget`](/concepts/rpc-target/)
@@ -34,12 +43,6 @@ The following types can be passed over RPC, in arguments or return values:
 
 Anything passed by reference produces a **stub** on the far side, and stubs must be
 [disposed](/concepts/disposal/).
-
-## Not supported yet
-
-These may be added in the future:
-
-- `Map` and `Set`
 
 ## Intentionally not supported
 

@@ -61,6 +61,8 @@ export type {
   RpcSessionSnapshot,
   RpcSessionSnapshotImport,
   RpcSessionSnapshotExport,
+  RpcSessionExportProvenance,
+  RpcSessionProvenanceSegment,
 } from "./hibernation.js";
 export type { HibernatableWebSocketOptions };
 

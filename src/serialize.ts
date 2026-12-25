@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook } from "./core.js";
+import { StubHook, RpcPayload, typeForRpc, RpcStub, RpcPromise, LocatedPromise, PropertyName, mapKeyToPropertyName, ProvenancePath, ContainerEntryRef, RpcTarget, unwrapStubAndPath, streamImpl, PromiseStubHook, PayloadStubHook } from "./core.js";
 
 export type ImportId = number;
 export type ExportId = number;
@@ -162,8 +162,8 @@ export function swapByteOrder(bytes: Uint8Array, elementSize: number): void {
 }
 
 export interface Exporter {
-  exportStub(hook: StubHook, path?: (string | number)[]): ExportId;
-  exportPromise(hook: StubHook, path?: (string | number)[]): ExportId;
+  exportStub(hook: StubHook, path?: ProvenancePath): ExportId;
+  exportPromise(hook: StubHook, path?: ProvenancePath): ExportId;
   getImport(hook: StubHook): ImportId | undefined;
 
   // If a serialization error occurs after having exported some capabilities, this will be called
@@ -264,7 +264,7 @@ export class Devaluator {
   private exports?: Array<ExportId>;
 
   private devaluateImpl(
-      value: unknown, parent: object | undefined, depth: number, path: (string | number)[]): unknown {
+      value: unknown, parent: object | undefined, depth: number, path: ProvenancePath): unknown {
     if (depth >= DEFAULT_MAX_DEPTH) {
       throw new Error(
           "Serialization exceeded maximum allowed depth. (Does the message contain cycles?)");
@@ -320,6 +320,69 @@ export class Devaluator {
         return [result];
       }
 
+      case "set": {
+        let set = <Set<unknown>>value;
+        let setElements = [...set];
+        let elements: unknown[] = [];
+
+        // Validate all direct elements before encoding any of them. Encoding streams and Blobs
+        // creates pipes immediately, and those pipes cannot be rolled back if a later element is
+        // rejected.
+        for (let element of setElements) {
+          switch (typeForRpc(element)) {
+            case "blob":
+              throw new TypeError("Cannot serialize a Blob as an element of a Set.");
+            case "rpc-promise":
+            case "rpc-thenable":
+              throw new TypeError(
+                  "Cannot serialize a promise as an element of a Set. Await the value before " +
+                  "adding it to the Set.");
+          }
+        }
+
+        for (let element of setElements) {
+          // The provenance path addresses the element by its position in iteration order.
+          elements.push(this.devaluateImpl(
+              element, set, depth + 1,
+              path.concat(new ContainerEntryRef(elements.length, "element"))));
+        }
+        return ["set", elements];
+      }
+
+      case "map": {
+        let map = <Map<unknown, unknown>>value;
+        let mapEntries = [...map];
+        let entries: unknown[] = [];
+
+        // Keys follow the same rules as `Set` elements: a promise or Blob would have to be
+        // substituted into the key position after delivery, which a `Map` cannot do without
+        // rebuilding itself. Values may be promises or Blobs. As with `Set`, validate all keys
+        // before encoding anything, since encoded streams and Blobs (including in values) create
+        // pipes that cannot be rolled back.
+        for (let [key] of mapEntries) {
+          switch (typeForRpc(key)) {
+            case "blob":
+              throw new TypeError("Cannot serialize a Blob as a key of a Map.");
+            case "rpc-promise":
+            case "rpc-thenable":
+              throw new TypeError(
+                  "Cannot serialize a promise as a key of a Map. Await the value before using it " +
+                  "as a key.");
+          }
+        }
+
+        for (let [key, val] of mapEntries) {
+          entries.push([
+            // As for Set: the provenance path addresses the entry by iteration position.
+            this.devaluateImpl(
+                key, map, depth + 1, path.concat(new ContainerEntryRef(entries.length, "key"))),
+            this.devaluateImpl(
+                val, map, depth + 1, path.concat(new ContainerEntryRef(entries.length, "value"))),
+          ]);
+        }
+        return ["map", entries];
+      }
+
       case "bigint":
         // At structuredClonable level, keep BigInt as native value
         if (this.encodingLevel === "structuredClonable") {
@@ -365,6 +428,10 @@ export class Devaluator {
         // At structuredClonable or jsonCompatibleWithBytes level, keep the bytes raw.
         if (this.encodingLevel === "structuredClonable" ||
             this.encodingLevel === "jsonCompatibleWithBytes") {
+          // Copy partial views so the transport can't send the whole backing buffer.
+          if (bytes.byteLength !== bytes.buffer.byteLength) {
+            bytes = new Uint8Array(bytes);
+          }
           return alternateTypeName === undefined
               ? ["bytes", bytes] : ["bytes", bytes, alternateTypeName];
         }
@@ -527,6 +594,7 @@ export class Devaluator {
         // synchronously, and we MUST serialize the message synchronously. Hence, we have no choice
         // but to use streaming even for small blobs.
         let blob = value as Blob;
+
         let readable = blob.stream();
         let hook = streamImpl.createReadableStreamHook(readable);
         let importId = this.exporter.createPipe(readable, hook);
@@ -692,7 +760,7 @@ export class Devaluator {
   private devaluateHook(
       type: "export" | "promise" | "writable",
       hook: StubHook,
-      path: (string | number)[]): unknown {
+      path: ProvenancePath): unknown {
     if (!this.exports) this.exports = [];
     let exportId = type === "promise" ? this.exporter.exportPromise(hook, path)
                                       : this.exporter.exportStub(hook, path);
@@ -812,7 +880,7 @@ export class Evaluator {
   }
 
   private evaluateImpl(
-      value: unknown, parent: object, property: string | number, depth: number): unknown {
+      value: unknown, parent: object, property: PropertyName, depth: number): unknown {
     let maxDepth = this.limits.maxDepth;
     if (depth >= maxDepth) {
       throw new TypeError(
@@ -863,6 +931,38 @@ export class Evaluator {
               (value.length === 2 ||
                (value.length === 3 && typeof value[2] === "string"))) {
             return new RegExp(value[1], value[2] as string | undefined);
+          }
+          break;
+        case "set":
+          if (value.length === 2 && value[1] instanceof Array) {
+            let elements = value[1];
+            let set = new Set();
+            for (let i = 0; i < elements.length; i++) {
+              let copy = this.evaluateImpl(elements[i], set, i, depth + 1);
+              if (copy instanceof RpcPromise) {
+                throw new TypeError("Cannot deserialize a promise as an element of a Set.");
+              }
+              set.add(copy);
+            }
+            return set;
+          }
+          break;
+        case "map":
+          if (value.length === 2 && value[1] instanceof Array) {
+            let entries = value[1];
+            let map = new Map();
+            for (let i = 0; i < entries.length; i++) {
+              let entry = entries[i];
+              if (!(entry instanceof Array) || entry.length !== 2) {
+                throw new TypeError("Map entries must be serialized as key/value pairs.");
+              }
+              let key = this.evaluateImpl(entry[0], map, i, depth + 1);
+              if (key instanceof RpcPromise) {
+                throw new TypeError("Cannot deserialize a promise as a key of a Map.");
+              }
+              map.set(key, this.evaluateImpl(entry[1], map, mapKeyToPropertyName(key), depth + 1));
+            }
+            return map;
           }
           break;
         case "bytes": {
@@ -1112,7 +1212,7 @@ export class Evaluator {
               return promise;
             } else {
               this.hooks.push(hook);
-              return new RpcPromise(hook, []);
+              return new RpcStub(hook);
             }
           };
 

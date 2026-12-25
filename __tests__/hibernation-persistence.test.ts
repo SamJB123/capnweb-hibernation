@@ -2556,3 +2556,526 @@ describe("hibernation replay cleanup", () => {
     } finally { connection.api[Symbol.dispose](); }
   });
 });
+
+// =======================================================================================
+// Capabilities held inside Set / Map values
+//
+// Sets and Maps have no properties, so export provenance addresses their entries by iteration
+// position (`containerPath` in the snapshot) rather than by property path.
+
+class ContainerMetrics {
+  readonly calls = new Map<string, number>();
+  readonly disposed: string[] = [];
+  count(method: string): number {
+    return this.calls.get(method) ?? 0;
+  }
+}
+
+class Token extends RpcTarget {
+  #uses = 0;
+  constructor(private readonly name: string, private readonly metrics: ContainerMetrics) {
+    super();
+  }
+  identify(): string {
+    return this.name;
+  }
+  use(): number {
+    return ++this.#uses;
+  }
+  [Symbol.dispose](): void {
+    this.metrics.disposed.push(this.name);
+  }
+}
+
+class ContainerRoot extends RpcTarget {
+  readonly topics = new Map<string, Set<any>>();
+
+  constructor(private readonly metrics: ContainerMetrics) {
+    super();
+  }
+
+  #called(method: string): void {
+    this.metrics.calls.set(method, this.metrics.count(method) + 1);
+  }
+
+  #token(name: string): Token {
+    return new Token(name, this.metrics);
+  }
+
+  #subscribe(topic: string, sink: any): Subscription {
+    const held = sink.dup();
+    let set = this.topics.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topics.set(topic, set);
+    }
+    set.add(held);
+    return new Subscription(() => {
+      if (set!.delete(held)) held[Symbol.dispose]();
+    });
+  }
+
+  tokenSet(prefix: string): Set<Token> {
+    this.#called("tokenSet");
+    return new Set([this.#token(`${prefix}:a`), this.#token(`${prefix}:b`), this.#token(`${prefix}:c`)]);
+  }
+
+  /** Primitives and plain values ahead of the capabilities, so a position that
+   *  counted only capabilities (or only exports) would land on the wrong entry. */
+  mixedSet(): Set<unknown> {
+    this.#called("mixedSet");
+    return new Set<unknown>([
+      "x", 7, null, this.#token("bare"), { deep: this.#token("in-object") },
+      [1, this.#token("in-array")], new Date(5),
+    ]);
+  }
+
+  tokenMap(): Map<unknown, Token> {
+    this.#called("tokenMap");
+    return new Map<unknown, Token>([
+      ["first", this.#token("first")], [3, this.#token("three")], ["last", this.#token("last")],
+    ]);
+  }
+
+  /** Keys that are not strings or numbers cannot be looked up by value on restore. */
+  structuredKeyMap(): Map<unknown, unknown> {
+    this.#called("structuredKeyMap");
+    return new Map<unknown, unknown>([
+      [{ id: 1 }, this.#token("object-key")],
+      [[1, 2], { nested: this.#token("array-key") }],
+      [new Date(9), this.#token("date-key")],
+    ]);
+  }
+
+  capabilityKeyMap(): Map<unknown, unknown> {
+    this.#called("capabilityKeyMap");
+    return new Map<unknown, unknown>([
+      [this.#token("key-0"), "label"],
+      [this.#token("key-1"), this.#token("value-1")],
+    ]);
+  }
+
+  deep(): unknown {
+    this.#called("deep");
+    return {
+      plain: this.#token("plain"),
+      groups: [
+        "skip",
+        new Map<string, unknown>([
+          ["g0", new Set([this.#token("g0:a"), this.#token("g0:b")])],
+          ["g1", { list: [new Set<unknown>(["pad", this.#token("g1:a")])] }],
+        ]),
+      ],
+      index: new Set([new Map([["k", new Set([this.#token("set-map-set")])]])]),
+    };
+  }
+
+  subscribeSet(sink: any): Set<Subscription> {
+    this.#called("subscribeSet");
+    return new Set([this.#subscribe("s0", sink), this.#subscribe("s1", sink), this.#subscribe("s2", sink)]);
+  }
+
+  subscribeMap(sink: any): Map<string, Subscription> {
+    this.#called("subscribeMap");
+    return new Map([["m0", this.#subscribe("m0", sink)], ["m1", this.#subscribe("m1", sink)]]);
+  }
+
+  /** Callbacks arriving INSIDE a Set / Map argument. */
+  registerSinks(sinks: Set<any>, byTopic: Map<string, any>): void {
+    this.#called("registerSinks");
+    for (const sink of sinks) this.#subscribe("all", sink);
+    for (const [topic, sink] of byTopic) this.#subscribe(topic, sink);
+  }
+
+  broadcastTopic(topic: string, value: string): void {
+    for (const sub of this.topics.get(topic) ?? []) {
+      sub.onUpdate(`${topic}:${value}`)[Symbol.dispose]();
+    }
+  }
+
+  noContainers(): { handle: Token } {
+    return { handle: this.#token("no-container") };
+  }
+}
+
+async function connectContainers(codecOptions: LayeredCodecOptions | false = false) {
+  const store = new CountingSessionStore();
+  const metrics = new ContainerMetrics();
+  const { client, server } = createFakeWebSocketPair();
+  const session = await __experimental_newHibernatableWebSocketRpcSession(
+    server as unknown as WebSocket,
+    new ContainerRoot(metrics),
+    { sessionStore: store, ...(codecOptions ? { codec: createCborCodec(codecOptions) } : {}) },
+  );
+  if (!session) throw new Error("failed to create container session");
+  server.addEventListener("message", (event) => session.handleMessage(event.data));
+  const api: any = newWebSocketRpcSession<any>(
+    client as unknown as WebSocket, undefined,
+    { ...(codecOptions ? { codec: createCborCodec(codecOptions) } : {}) });
+  return { api, client, metrics, session: session as any, store, codecOptions };
+}
+
+type ContainerConnection = Awaited<ReturnType<typeof connectContainers>>;
+
+/** Hibernate and wake the server half. Updates `connection.session` so a test can
+ *  wake repeatedly. The snapshot goes through JSON, as real storage would. */
+async function wakeContainers(
+    connection: ContainerConnection,
+    transformSnapshot?: (snapshot: any) => void) {
+  const sessionId: string = connection.session.sessionId;
+  const live = connection.session.__experimental_snapshot();
+  const snapshot = connection.codecOptions
+    ? structuredClone(live) : JSON.parse(JSON.stringify(live));
+  transformSnapshot?.(snapshot);
+  connection.store.snapshots.set(sessionId, snapshot);
+
+  const server = new FakeWebSocket();
+  connection.client.connect(server);
+  server.connect(connection.client);
+  const restored = await __experimental_newHibernatableWebSocketRpcSession(
+    server as unknown as WebSocket,
+    new ContainerRoot(connection.metrics),
+    {
+      sessionStore: connection.store,
+      sessionId,
+      ...(connection.codecOptions ? { codec: createCborCodec(connection.codecOptions) } : {}),
+    },
+  );
+  if (!restored) throw new Error("failed to restore container session");
+  server.addEventListener("message", (event) => restored.handleMessage(event.data));
+  connection.session = restored;
+  return snapshot;
+}
+
+function containerPaths(snapshot: any): unknown[] {
+  return snapshot.exports.map((exp: any) => exp.provenance?.containerPath);
+}
+
+describe("capabilities inside Set and Map values survive a wake (lazy restoration)", () => {
+  it("restores every element of a Set returned directly by a call", async () => {
+    const connection = await connectContainers();
+    const tokens = [...await connection.api.tokenSet("p")] as any[];
+    expect(tokens).toHaveLength(3);
+    expect(await tokens[1].use()).toBe(1);
+    expect(await tokens[1].use()).toBe(2);
+
+    const snapshot = await wakeContainers(connection);
+    expect(snapshot.version).toBe(4);
+    expect(containerPaths(snapshot)).toEqual([[["set", 0]], [["set", 1]], [["set", 2]]]);
+
+    // Each handle reaches ITS OWN element of the re-created Set, in any order of use.
+    expect(await tokens[2].identify()).toBe("p:c");
+    expect(await tokens[0].identify()).toBe("p:a");
+    expect(await tokens[1].identify()).toBe("p:b");
+    // A fresh instance on the woken server, and a stable one across calls.
+    expect(await tokens[1].use()).toBe(1);
+    expect(await tokens[1].use()).toBe(2);
+    // The whole family was rebuilt from ONE re-evaluation of the call.
+    expect(connection.metrics.count("tokenSet")).toBe(2);
+  });
+
+  it("counts positions over every element, not just the capabilities", async () => {
+    const connection = await connectContainers();
+    const elements = [...await connection.api.mixedSet()] as any[];
+    expect(elements.slice(0, 3)).toEqual(["x", 7, null]);
+
+    const snapshot = await wakeContainers(connection);
+    expect(containerPaths(snapshot)).toEqual([
+      [["set", 3]], [["set", 4], "deep"], [["set", 5], 1],
+    ]);
+    expect(await elements[3].identify()).toBe("bare");
+    expect(await elements[4].deep.identify()).toBe("in-object");
+    expect(await elements[5][1].identify()).toBe("in-array");
+    expect(connection.metrics.count("mixedSet")).toBe(2);
+  });
+
+  it("restores Map values under string and number keys", async () => {
+    const connection = await connectContainers();
+    const map = await connection.api.tokenMap() as Map<unknown, any>;
+    expect([...map.keys()]).toEqual(["first", 3, "last"]);
+
+    const snapshot = await wakeContainers(connection);
+    expect(containerPaths(snapshot)).toEqual([
+      [["mapValue", 0]], [["mapValue", 1]], [["mapValue", 2]],
+    ]);
+    expect(await map.get("last").identify()).toBe("last");
+    expect(await map.get(3).identify()).toBe("three");
+    expect(await map.get("first").identify()).toBe("first");
+    expect(await map.get("first").use()).toBe(1);
+  });
+
+  it("restores Map values under object, array and Date keys", async () => {
+    const connection = await connectContainers();
+    const entries = [...await connection.api.structuredKeyMap()] as [unknown, any][];
+    expect(entries[0][0]).toEqual({ id: 1 });
+    expect(entries[1][0]).toEqual([1, 2]);
+
+    await wakeContainers(connection);
+    expect(await entries[2][1].identify()).toBe("date-key");
+    expect(await entries[1][1].nested.identify()).toBe("array-key");
+    expect(await entries[0][1].identify()).toBe("object-key");
+  });
+
+  it("restores capabilities used as Map keys, alongside capability values", async () => {
+    const connection = await connectContainers();
+    const entries = [...await connection.api.capabilityKeyMap()] as [any, any][];
+    expect(entries[0][1]).toBe("label");
+
+    const snapshot = await wakeContainers(connection);
+    expect(containerPaths(snapshot)).toEqual([
+      [["mapKey", 0]], [["mapKey", 1]], [["mapValue", 1]],
+    ]);
+    expect(await entries[1][1].identify()).toBe("value-1");
+    expect(await entries[1][0].identify()).toBe("key-1");
+    expect(await entries[0][0].identify()).toBe("key-0");
+    expect(connection.metrics.count("capabilityKeyMap")).toBe(2);
+  });
+
+  it("navigates Sets and Maps nested in each other and in objects and arrays", async () => {
+    const connection = await connectContainers();
+    const result = await connection.api.deep();
+    const groups = result.groups[1] as Map<string, any>;
+    const g0 = [...groups.get("g0")] as any[];
+    const g1 = [...groups.get("g1").list[0]] as any[];
+    const innermost = [...[...[...result.index][0].values()][0]] as any[];
+
+    const snapshot = await wakeContainers(connection);
+    expect(containerPaths(snapshot)).toEqual([
+      undefined,  // `plain` needs no container addressing and keeps its instruction form
+      ["groups", 1, ["mapValue", 0], ["set", 0]],
+      ["groups", 1, ["mapValue", 0], ["set", 1]],
+      ["groups", 1, ["mapValue", 1], "list", 0, ["set", 1]],
+      ["index", ["set", 0], ["mapValue", 0], ["set", 0]],
+    ]);
+    expect(snapshot.exports[0].provenance.instructions).toBeDefined();
+
+    expect(await innermost[0].identify()).toBe("set-map-set");
+    expect(await g1[1].identify()).toBe("g1:a");
+    expect(await g0[1].identify()).toBe("g0:b");
+    expect(await g0[0].identify()).toBe("g0:a");
+    expect(await result.plain.identify()).toBe("plain");
+    expect(connection.metrics.count("deep")).toBe(2);
+  });
+
+  it("keeps working across repeated hibernations", async () => {
+    const connection = await connectContainers();
+    const tokens = [...await connection.api.tokenSet("r")] as any[];
+    const map = await connection.api.tokenMap() as Map<unknown, any>;
+
+    for (let round = 0; round < 3; round++) {
+      const snapshot = await wakeContainers(connection);
+      expect(snapshot.version).toBe(4);
+      expect(snapshot.exports).toHaveLength(6);
+      expect(await tokens[2].identify()).toBe("r:c");
+      expect(await tokens[0].use()).toBe(1);
+      expect(await map.get(3).identify()).toBe("three");
+    }
+    // A wake with nothing used in between must not lose the handles either.
+    await wakeContainers(connection);
+    await wakeContainers(connection);
+    expect(await tokens[1].identify()).toBe("r:b");
+    expect(await map.get("last").identify()).toBe("last");
+  });
+
+  it("omits an entry released before hibernation and restores the rest by position", async () => {
+    const connection = await connectContainers();
+    const tokens = [...await connection.api.tokenSet("s")] as any[];
+    tokens[0][Symbol.dispose]();
+    await flush();
+    expect(connection.metrics.disposed).toEqual(["s:a"]);
+
+    const snapshot = await wakeContainers(connection);
+    // Positions still refer to the ORIGINAL layout: the survivors are elements 1 and 2.
+    expect(containerPaths(snapshot)).toEqual([[["set", 1]], [["set", 2]]]);
+    expect(await tokens[1].identify()).toBe("s:b");
+    expect(await tokens[2].identify()).toBe("s:c");
+  });
+
+  it("disposes each restored entry exactly once, when its own stub is released", async () => {
+    const connection = await connectContainers();
+    const tokens = [...await connection.api.tokenSet("d")] as any[];
+    const map = await connection.api.tokenMap() as Map<unknown, any>;
+    await wakeContainers(connection);
+    expect(await tokens[0].identify()).toBe("d:a");
+    expect(await map.get("first").identify()).toBe("first");
+    await flush();
+    const before = connection.metrics.disposed.length;
+
+    tokens[1][Symbol.dispose]();
+    await flush();
+    expect(connection.metrics.disposed.slice(before)).toEqual(["d:b"]);
+    expect(await tokens[0].use()).toBe(1);
+    expect(await tokens[2].identify()).toBe("d:c");
+
+    map.get(3)[Symbol.dispose]();
+    await flush();
+    expect(connection.metrics.disposed.slice(before)).toEqual(["d:b", "three"]);
+    expect(await map.get("last").identify()).toBe("last");
+
+    tokens[0][Symbol.dispose]();
+    tokens[2][Symbol.dispose]();
+    map.get("first")[Symbol.dispose]();
+    map.get("last")[Symbol.dispose]();
+    await flush();
+    expect([...connection.metrics.disposed.slice(before)].sort()).toEqual(
+      ["d:a", "d:b", "d:c", "first", "last", "three"]);
+    expect(connection.session.__experimental_snapshot().exports).toEqual([]);
+  });
+
+  it("works with every wire codec", async () => {
+    const configurations: Array<LayeredCodecOptions | false> = [
+      false,
+      { stateful: false, optimizeEnvelope: true, structuredClone: true },
+      { stateful: true, optimizeEnvelope: false, structuredClone: true },
+      DEFAULT_LAYERED_CODEC,
+      { stateful: true, optimizeEnvelope: true, structuredClone: false },
+      { stateful: false, optimizeEnvelope: false, structuredClone: false },
+    ];
+    for (const codec of configurations) {
+      const connection = await connectContainers(codec);
+      const tokens = [...await connection.api.tokenSet("c")] as any[];
+      const result = await connection.api.deep();
+      const g1 = [...(result.groups[1] as Map<string, any>).get("g1").list[0]] as any[];
+      const keyed = [...await connection.api.capabilityKeyMap()] as [any, any][];
+
+      const snapshot = await wakeContainers(connection);
+      expect(snapshot.version).toBe(4);
+      expect(await tokens[2].identify()).toBe("c:c");
+      expect(await g1[1].identify()).toBe("g1:a");
+      expect(await keyed[1][0].identify()).toBe("key-1");
+
+      await wakeContainers(connection);
+      expect(await tokens[0].identify()).toBe("c:a");
+      expect(await keyed[1][1].use()).toBe(1);
+    }
+  });
+});
+
+describe("capability-capturing calls that return or receive Sets and Maps (eager replay)", () => {
+  it("subscriptions returned in a Set keep pushing, and each is revocable on its own", async () => {
+    const connection = await connectContainers();
+    const sink = new RecordingSink();
+    const subs = [...await connection.api.subscribeSet(sink)] as any[];
+    for (const topic of ["s0", "s1", "s2"]) await connection.api.broadcastTopic(topic, "x");
+    await flush();
+    expect(sink.received).toEqual(["s0:x", "s1:x", "s2:x"]);
+
+    const snapshot = await wakeContainers(connection);
+    expect(snapshot.importReplays).toHaveLength(1);
+    expect(snapshot.importReplays[0].producesExportIds).toHaveLength(3);
+
+    for (const topic of ["s0", "s1", "s2"]) await connection.api.broadcastTopic(topic, "y");
+    await flush();
+    expect(sink.received.slice(3)).toEqual(["s0:y", "s1:y", "s2:y"]);
+    expect(connection.metrics.count("subscribeSet")).toBe(2);
+    expect(await subs[1].ping()).toBe(1);
+
+    subs[1][Symbol.dispose]();
+    await flush();
+    for (const topic of ["s0", "s1", "s2"]) await connection.api.broadcastTopic(topic, "z");
+    await flush();
+    expect(sink.received.slice(6)).toEqual(["s0:z", "s2:z"]);
+  });
+
+  it("subscriptions returned as Map values keep pushing across two wakes", async () => {
+    const connection = await connectContainers();
+    const sink = new RecordingSink();
+    const subs = await connection.api.subscribeMap(sink) as Map<string, any>;
+
+    await wakeContainers(connection);
+    await connection.api.broadcastTopic("m0", "a");
+    await connection.api.broadcastTopic("m1", "a");
+    await flush();
+    expect(sink.received).toEqual(["m0:a", "m1:a"]);
+
+    subs.get("m0")[Symbol.dispose]();
+    await flush();
+    await wakeContainers(connection);
+    await connection.api.broadcastTopic("m0", "b");
+    await connection.api.broadcastTopic("m1", "b");
+    await flush();
+    expect(sink.received.slice(2)).toEqual(["m1:b"]);
+    expect(await subs.get("m1").ping()).toBe(1);
+  });
+
+  it("callbacks passed inside Set and Map arguments are re-registered after a wake", async () => {
+    const connection = await connectContainers();
+    const a = new RecordingSink();
+    const b = new RecordingSink();
+    const keyed = new RecordingSink();
+    await connection.api.registerSinks(new Set([a, b]), new Map([["only", keyed]]));
+    await connection.api.broadcastTopic("all", "1");
+    await connection.api.broadcastTopic("only", "1");
+    await flush();
+    expect([a.received, b.received, keyed.received]).toEqual([["all:1"], ["all:1"], ["only:1"]]);
+
+    const snapshot = await wakeContainers(connection);
+    expect(snapshot.importReplays).toHaveLength(1);
+    await connection.api.broadcastTopic("all", "2");
+    await connection.api.broadcastTopic("only", "2");
+    await flush();
+    expect([a.received, b.received, keyed.received]).toEqual([
+      ["all:1", "all:2"], ["all:1", "all:2"], ["only:1", "only:2"],
+    ]);
+    expect(connection.metrics.count("registerSinks")).toBe(2);
+  });
+});
+
+describe("Set / Map provenance: snapshot format and boundaries", () => {
+  it("leaves snapshots without container provenance at their existing version", async () => {
+    const connection = await connectContainers();
+    const result = await connection.api.noContainers();
+    // Sets and Maps that carry no capabilities do not change the snapshot either.
+    const released = [...await connection.api.structuredKeyMap()] as [unknown, any][];
+    // Release every capability that call returned: nothing container-held is left exported.
+    released[0][1][Symbol.dispose]();
+    released[1][1].nested[Symbol.dispose]();
+    released[2][1][Symbol.dispose]();
+    await flush();
+
+    const snapshot = await wakeContainers(connection);
+    expect(snapshot.version).toBe(2);
+    expect(containerPaths(snapshot)).toEqual([undefined]);
+    expect(await result.handle.identify()).toBe("no-container");
+  });
+
+  it("produces a snapshot that survives JSON storage unchanged", async () => {
+    const connection = await connectContainers();
+    const result = await connection.api.deep();
+    const live = connection.session.__experimental_snapshot();
+    expect(JSON.parse(JSON.stringify(live))).toEqual(live);
+    expect(result.plain).toBeDefined();
+  });
+
+  it("refuses a snapshot whose containerPath is malformed instead of binding something else", async () => {
+    for (const bad of [[["bogus", 0]], [["set", -1]], [["set", 1.5]], [["set"]], [{ set: 0 }], "x"]) {
+      const connection = await connectContainers();
+      const tokens = [...await connection.api.tokenSet("m")] as any[];
+      await wakeContainers(connection, (snapshot) => {
+        snapshot.exports[0].provenance.containerPath = bad;
+      });
+      expect(await rpcRejectionMessage(tokens[0].identify())).toMatch(/containerPath/);
+    }
+  });
+
+  it("fails the call, rather than reaching a neighbour, when the position no longer exists", async () => {
+    const connection = await connectContainers();
+    const tokens = [...await connection.api.tokenSet("o")] as any[];
+    await wakeContainers(connection, (snapshot) => {
+      snapshot.exports[0].provenance.containerPath = [["set", 9]];
+      snapshot.exports[1].provenance.containerPath = [["mapValue", 1]];  // wrong container kind
+    });
+    expect(await rpcRejectionMessage(tokens[0].identify())).toBeDefined();
+    expect(await rpcRejectionMessage(tokens[1].identify())).toBeDefined();
+    expect(await tokens[2].identify()).toBe("o:c");
+  });
+
+  it("does not let a peer pipeline into a Set or Map entry over the wire", async () => {
+    const connection = await connectContainers();
+    // Positional addressing is internal to restoration; the public protocol is unchanged.
+    expect(await rpcRejectionMessage(connection.api.tokenSet("w")[0].identify())).toBeDefined();
+    expect(await rpcRejectionMessage(connection.api.tokenMap()[0][1].identify())).toBeDefined();
+    expect(await rpcRejectionMessage(connection.api.tokenMap().first.identify())).toBeDefined();
+    expect(await connection.api.tokenSet("w")[0]).toBeUndefined();
+  });
+});

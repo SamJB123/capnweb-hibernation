@@ -1,5 +1,17 @@
 # capnweb-validate
 
+## 0.3.2
+
+### Patch Changes
+
+- [#305](https://github.com/cloudflare/capnweb/pull/305) [`23d8e79`](https://github.com/cloudflare/capnweb/commit/23d8e79568be29e866e2f42aa2a42262e69121fd) Thanks [@ndisidore](https://github.com/ndisidore)! - Fix optional members of `T` (`build?: number`) being typed as possibly `undefined` on `RpcStub<T>`, `RpcPromise<T>` and `ValidatedStub<T>`. Reading a stub member always yields a promise, so the member is required again, as it was before 0.13.0; the awaited value is still `number | undefined`.
+
+## 0.3.1
+
+### Patch Changes
+
+- [#298](https://github.com/cloudflare/capnweb/pull/298) [`098dca7`](https://github.com/cloudflare/capnweb/commit/098dca7c9f3c9fba9dfb29da92dbde2f6adac199) Thanks [@teamchong](https://github.com/teamchong)! - Fixed `@validateRpc()` methods wrapping an already-existing stub in a `Proxy` when returning it. Over Workers RPC, this caused the returned stub to lose its persistence and made its methods uncallable.
+
 ## 0.3.0
 
 ### Minor Changes

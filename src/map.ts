@@ -2,7 +2,7 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, PropertyPath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
+import { StubHook, PropertyPath, ProvenancePath, RpcPayload, RpcStub, RpcPromise, withCallInterceptor, ErrorStubHook, mapImpl, PayloadStubHook, unwrapStubAndPath, unwrapStubNoProperties } from "./core.js";
 import { Devaluator, Exporter, Importer, ExportId, ImportId, Evaluator, RpcLimits, DEFAULT_LIMITS } from "./serialize.js";
 
 let currentMapBuilder: MapBuilder | undefined;
@@ -122,7 +122,7 @@ export class MapBuilder implements Exporter {
   // ---------------------------------------------------------------------------
   // implements Exporter
 
-  exportStub(hook: StubHook, _path?: PropertyPath): ExportId {
+  exportStub(hook: StubHook, _path?: ProvenancePath): ExportId {
     // It appears someone did something like:
     //
     //     stub.map(x => { return x.doSomething(new MyRpcTarget()); })
@@ -139,7 +139,7 @@ export class MapBuilder implements Exporter {
         "Can't construct an RpcTarget or RPC callback inside a mapper function. Try creating a " +
         "new RpcStub outside the callback first, then using it inside the callback.");
   }
-  exportPromise(hook: StubHook, _path?: PropertyPath): ExportId {
+  exportPromise(hook: StubHook, _path?: ProvenancePath): ExportId {
     return this.exportStub(hook);
   }
   getImport(hook: StubHook): ImportId | undefined {

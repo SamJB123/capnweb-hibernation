@@ -75,6 +75,7 @@ type BaseType =
   | bigint
   | string
   | Date
+  | Set<unknown>
   | Error
   | RegExp
   | Blob
@@ -217,10 +218,11 @@ type MapCallbackValue<T> =
     : never;
 type MapCallbackReturn<V> =
   InvalidNativePromiseInMapResult<V> extends never ? V : never;
+// `-?`: reading a stub member never yields `undefined` (mirrors `Provider`).
 export type ValidatedStub<T> = MaybeCallableStub<T> &
   (T extends object
     ? Pick<
-        { [K in keyof T]: StubMethodOrProperty<T[K]> },
+        { [K in keyof T]-?: StubMethodOrProperty<T[K]> },
         Exclude<
           keyof T,
           | symbol
@@ -855,6 +857,15 @@ function wrapResolvedValue(
     let valueType = typeof value;
     if (value === null || (valueType !== "object" && valueType !== "function"))
       return value;
+    if (
+      side === "server" &&
+      typeof Reflect.get(value as object, "dup") === "function"
+    ) {
+      // A value with `dup()` is already a stub, not a local `RpcTarget`. Its target
+      // validates its own calls, and wrapping a workerd stub in a `Proxy` breaks
+      // native RPC serialization and `ctx.restore()` persistence.
+      return value;
+    }
     return side === "server"
       ? wrapServerTarget(value as object, shape.service)
       : wrapClientStub(value as object, shape.service);
