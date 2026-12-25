@@ -74,12 +74,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SamJB123/capnweb-experiments.git"
+    "url": "git+https://github.com/SamJB123/capnweb-hibernation.git"
   },
   "bugs": {
-    "url": "https://github.com/SamJB123/capnweb-experiments/issues"
+    "url": "https://github.com/SamJB123/capnweb-hibernation/issues"
   },
-  "homepage": "https://github.com/SamJB123/capnweb-experiments#readme",
+  "homepage": "https://github.com/SamJB123/capnweb-hibernation#readme",
   "pnpm": {
     "onlyBuiltDependencies": [
       "esbuild",
